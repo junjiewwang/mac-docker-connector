@@ -1,6 +1,8 @@
 package main
 
 import (
+	"desktop-connector/internal/dataplane"
+	"desktop-connector/internal/infra"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -77,8 +79,19 @@ type managedDesiredResources struct {
 	Unresolved    []string
 }
 
+// DestinationSink receives the networks the host may reach, as a data plane
+// that forwards in user space needs them: there is then nothing for the
+// kernel's iptables rules and routes to forward. The kernel data plane has
+// none: it comes as nil, and a nil *dataplane.Destinations counts as nil too.
+type DestinationSink interface {
+	SetDestinations(cidrs []string) error
+}
+
 type AutoReconciler struct {
 	linkMgr *LinkManager
+	// dest is set with a user-space data plane: the desired routes go to it
+	// then, and no rule or route is written.
+	dest DestinationSink
 
 	mu                sync.RWMutex
 	desired           DesiredNetworkState
@@ -88,9 +101,16 @@ type AutoReconciler struct {
 	lastManagedRoutes map[string]string
 }
 
-func NewAutoReconciler(linkMgr *LinkManager) *AutoReconciler {
+func NewAutoReconciler(linkMgr *LinkManager, dest DestinationSink) *AutoReconciler {
+	// The kernel data plane leaves its destinations a nil pointer, which in
+	// an interface is not nil: on the real VM that took the reconciler into
+	// the user-space branch, and the connector crashed on the pointer.
+	if d, ok := dest.(*dataplane.Destinations); ok && d == nil {
+		dest = nil
+	}
 	return &AutoReconciler{
 		linkMgr:           linkMgr,
+		dest:              dest,
 		lastManagedRoutes: make(map[string]string),
 	}
 }
@@ -147,6 +167,9 @@ func (r *AutoReconciler) AnnotateDesired(statuses []LinkStatus) {
 }
 
 func (r *AutoReconciler) Reconcile(reason string) error {
+	if r.dest != nil {
+		return r.reconcileDestinations(reason)
+	}
 	r.linkMgr.RefreshCache()
 	resources := r.buildDesiredResources()
 
@@ -169,6 +192,28 @@ func (r *AutoReconciler) Reconcile(reason string) error {
 		fmt.Printf("[AUTO] reconcile 完成: reason=%s rules=%d unresolved=%d\n", reason, len(resources.Rules), len(resources.Unresolved))
 	}
 	return nil
+}
+
+// reconcileDestinations gives a user-space data plane the desired routes as
+// the networks the host may reach. Nothing is written to iptables or to the
+// routing table, and no bridge needs to be found: the stack connects to the
+// destinations themselves.
+func (r *AutoReconciler) reconcileDestinations(reason string) error {
+	var networks []string
+	for _, route := range r.DesiredState().Routes {
+		if route.Network != "" {
+			networks = append(networks, route.Network)
+		}
+	}
+	var err error
+	if err = r.dest.SetDestinations(networks); err != nil {
+		err = fmt.Errorf("destinations: %w", err)
+	}
+	r.recordReconcileResult(nil, err)
+	if debug {
+		fmt.Printf("[AUTO] reconcile destinations: reason=%s networks=%d err=%v\n", reason, len(networks), err)
+	}
+	return err
 }
 
 func (r *AutoReconciler) recordReconcileResult(unresolved []string, err error) {
@@ -680,7 +725,7 @@ func listManagedRuleLines(table, chain string) ([]string, error) {
 		args = append(args, "-t", table)
 	}
 	args = append(args, "-S", chain)
-	out, err := runCommandSudo(args...)
+	out, err := infra.CombinedAsRoot(args...)
 	if err != nil {
 		return nil, fmt.Errorf("列出规则失败: table=%s chain=%s err=%v", table, chain, err)
 	}
@@ -715,7 +760,7 @@ func deleteManagedRuleLine(table, line string) error {
 	}
 	args = append(args, "-D", fields[1])
 	args = append(args, fields[2:]...)
-	if _, err := runCommandSudo(args...); err != nil {
+	if _, err := infra.CombinedAsRoot(args...); err != nil {
 		return fmt.Errorf("删除托管规则失败: %s => %v", line, err)
 	}
 	return nil
@@ -728,7 +773,7 @@ func addManagedRule(spec managedRuleSpec) error {
 	}
 	args = append(args, "-A", spec.Chain)
 	args = append(args, spec.withComment()...)
-	if _, err := runCommandSudo(args...); err != nil {
+	if _, err := infra.CombinedAsRoot(args...); err != nil {
 		return fmt.Errorf("添加托管规则失败: %s => %v", spec.line(), err)
 	}
 	return nil

@@ -1,23 +1,41 @@
 package main
 
 import (
+	"context"
+	"desktop-connector/internal/dataplane"
+	"desktop-connector/internal/dockerapi"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 )
 
+// DataPlaneSource reports what the data plane does: for /api/dataplane/status.
+type DataPlaneSource interface {
+	Stats() dataplane.StatsView
+}
+
+// ContainerLister gives the running containers, as the host resolves names by.
+type ContainerLister interface {
+	Containers(ctx context.Context) ([]dockerapi.Container, error)
+}
+
 // VMHTTPServer VM 端内嵌 HTTP 服务
 // 绑定 local IP:2522，仅通过 TUN 隧道内网可达
 type VMHTTPServer struct {
-	linkMgr     *LinkManager
-	reconciler  *AutoReconciler
-	localIP     string
-	port        int
-	server      *http.Server
+	linkMgr    *LinkManager
+	reconciler *AutoReconciler
+	localIP    string
+	port       int
+	server     *http.Server
+	// dataPlane is the data plane's name and, when it has one, its counters.
+	dataPlane string
+	stats     DataPlaneSource
+	// containers lists the running containers, when the daemon's socket is
+	// mounted into the connector; nil, and names cannot be resolved.
+	containers ContainerLister
 
 	// SSE 客户端管理
 	sseMu    sync.Mutex
@@ -25,12 +43,16 @@ type VMHTTPServer struct {
 }
 
 // NewVMHTTPServer 创建 VM HTTP 服务
-func NewVMHTTPServer(linkMgr *LinkManager, reconciler *AutoReconciler, localIP string, port int) *VMHTTPServer {
+// dataPlane names the data plane; stats and containers may be nil.
+func NewVMHTTPServer(linkMgr *LinkManager, reconciler *AutoReconciler, localIP string, port int, dataPlane string, stats DataPlaneSource, containers ContainerLister) *VMHTTPServer {
 	return &VMHTTPServer{
 		linkMgr:    linkMgr,
 		reconciler: reconciler,
 		localIP:    localIP,
 		port:       port,
+		dataPlane:  dataPlane,
+		stats:      stats,
+		containers: containers,
 	}
 }
 
@@ -45,9 +67,11 @@ func (s *VMHTTPServer) Start() error {
 	mux.HandleFunc("/api/revert", s.handleRevert)
 	mux.HandleFunc("/api/network/info", s.handleNetworkInfo)
 	mux.HandleFunc("/api/docker/subnets", s.handleDockerSubnets)
+	mux.HandleFunc("/api/docker/containers", s.handleDockerContainers)
 	mux.HandleFunc("/api/desired-state", s.handleDesiredState)
 	mux.HandleFunc("/api/reconcile/status", s.handleReconcileStatus)
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/dataplane/status", s.handleDataplaneStatus)
 
 	listenAddr := fmt.Sprintf("%s:%d", s.localIP, s.port)
 	s.server = &http.Server{
@@ -95,11 +119,114 @@ func (s *VMHTTPServer) corsMiddleware(next http.Handler) http.Handler {
 // handleHealth 健康检查端点
 func (s *VMHTTPServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "ok",
-		"version": "2.3",
-		"mode":    "service",
-		"time":    time.Now().Format(time.RFC3339),
+		"status":    "ok",
+		"version":   "2.3",
+		"mode":      "service",
+		"dataplane": s.dataPlane,
+		"time":      time.Now().Format(time.RFC3339),
 	})
+}
+
+// handleDataplaneStatus 数据面的计数
+// GET /api/dataplane/status
+func (s *VMHTTPServer) handleDataplaneStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		s.writeError(w, http.StatusMethodNotAllowed, "仅支持 GET 方法")
+		return
+	}
+	if s.stats == nil {
+		s.writeError(w, http.StatusNotFound, "该数据面没有计数")
+		return
+	}
+	payload := map[string]interface{}{
+		"dataplane": s.dataPlane,
+		"stats":     s.stats.Stats(),
+		"time":      time.Now().Format(time.RFC3339),
+	}
+	if stack, ok := s.stats.(interface {
+		Destinations() *dataplane.Destinations
+		EchoOff() string
+		EchoSocket() string
+	}); ok {
+		payload["destinations"] = stack.Destinations().Prefixes()
+		if why := stack.EchoOff(); why != "" {
+			payload["echo_relay_off"] = why
+		}
+		if kind := stack.EchoSocket(); kind != "" {
+			payload["echo_socket"] = kind
+		}
+	}
+	s.writeJSON(w, http.StatusOK, payload)
+}
+
+// containerView is a container of the listing, with the one address the host
+// resolves its names to.
+type containerView struct {
+	dockerapi.Container
+	Address string `json:"address"`
+}
+
+// handleDockerContainers 运行中的容器：名字、Compose 服务名和项目名、各网络的地址，
+// 以及 address：宿主机把它的名字解析到的那个地址。
+// GET /api/docker/containers
+// 清单取不到时 ok 为 false 并带 error，containers 是最后一次成功的清单。
+func (s *VMHTTPServer) handleDockerContainers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "仅支持 GET 方法")
+		return
+	}
+	containers := []containerView{}
+	payload := map[string]interface{}{
+		"time": time.Now().Format(time.RFC3339),
+	}
+	if s.containers == nil {
+		payload["ok"] = false
+		payload["error"] = "连接器没有配置 -docker-socket，容器名无从得知"
+	} else {
+		list, err := s.containers.Containers(r.Context())
+		routed := s.routedNetworks()
+		for _, c := range list {
+			containers = append(containers, containerView{Container: c, Address: addressFor(c.Addresses, routed)})
+		}
+		payload["ok"] = err == nil
+		if err != nil {
+			payload["error"] = err.Error()
+		}
+	}
+	payload["containers"] = containers
+	s.writeJSON(w, http.StatusOK, payload)
+}
+
+// routedNetworks are the networks the host had routed: an address in one of
+// them is the one to resolve a name to, of the several a container may have.
+func (s *VMHTTPServer) routedNetworks() []*net.IPNet {
+	if s.reconciler == nil {
+		return nil
+	}
+	var routed []*net.IPNet
+	for _, route := range s.reconciler.DesiredState().Routes {
+		if _, network, err := net.ParseCIDR(route.Network); err == nil && network.IP.To4() != nil {
+			routed = append(routed, network)
+		}
+	}
+	return routed
+}
+
+// addressFor picks the first address in a routed network, or, outside them
+// all, the first one; "" for a container that has none.
+func addressFor(addresses []string, routed []*net.IPNet) string {
+	if len(addresses) == 0 {
+		return ""
+	}
+	for _, addr := range addresses {
+		ip := net.ParseIP(addr)
+		for _, network := range routed {
+			if network.Contains(ip) {
+				return addr
+			}
+		}
+	}
+	return addresses[0]
 }
 
 // handleLinks 获取所有链路状态
@@ -167,10 +294,10 @@ func (s *VMHTTPServer) handleNetworkInfo(w http.ResponseWriter, r *http.Request)
 
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
 		"physical_interface": physIf,
-		"tun0_exists":       tun0Exists,
-		"bridges":           bridges,
-		"minikube":          mkInfo,
-		"time":              time.Now().Format(time.RFC3339),
+		"tun0_exists":        tun0Exists,
+		"bridges":            bridges,
+		"minikube":           mkInfo,
+		"time":               time.Now().Format(time.RFC3339),
 	})
 }
 
@@ -384,24 +511,4 @@ func (s *VMHTTPServer) writeError(w http.ResponseWriter, status int, message str
 		"error":   true,
 		"message": message,
 	})
-}
-
-// ==================== peerIP 提取工具 ====================
-
-// extractLocalIP 从 addr 参数（如 "192.168.252.1/24"）提取 local IP
-// local IP 就是 addr 中 CIDR 斜杠前的 IP，即 VM 本机 TUN 地址
-func extractLocalIP(addrCIDR string) string {
-	parts := strings.Split(addrCIDR, "/")
-	if len(parts) == 0 {
-		return ""
-	}
-	ip := net.ParseIP(parts[0])
-	if ip == nil {
-		return ""
-	}
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return ""
-	}
-	return ip4.String()
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"desktop-connector/internal/infra"
 	"fmt"
 	"os"
 	"regexp"
@@ -37,12 +38,12 @@ func (d *DnsManager) ConfigureDNS(minikubeInfo *MinikubeInfo) (bool, error) {
 	fmt.Printf("[DNS] Minikube DNS 服务 IP: %s\n", dnsIP)
 
 	// 检查 systemctl 是否可用
-	if !commandExists("systemctl") {
+	if !infra.CommandExists("systemctl") {
 		return false, fmt.Errorf("systemctl 命令不可用，跳过 DNS 配置")
 	}
 
 	// 检查 systemd-resolved 是否运行
-	out, err := runCommand("systemctl", "is-active", "systemd-resolved")
+	out, err := infra.Combined("systemctl", "is-active", "systemd-resolved")
 	if err != nil || strings.TrimSpace(out) != "active" {
 		return false, fmt.Errorf("systemd-resolved 服务未运行，跳过 DNS 配置")
 	}
@@ -79,7 +80,7 @@ Domains=cluster.local
 
 		// 重启 systemd-resolved
 		fmt.Println("[DNS] 重启 systemd-resolved 服务...")
-		if _, err := runCommandSudo("systemctl", "restart", "systemd-resolved"); err != nil {
+		if _, err := infra.CombinedAsRoot("systemctl", "restart", "systemd-resolved"); err != nil {
 			return false, fmt.Errorf("重启 systemd-resolved 失败: %v", err)
 		}
 		fmt.Println("[DNS] ✅ systemd-resolved 服务已重启")
@@ -87,7 +88,7 @@ Domains=cluster.local
 		// 等待服务完全启动
 		time.Sleep(1 * time.Second)
 
-		out, err := runCommand("systemctl", "is-active", "systemd-resolved")
+		out, err := infra.Combined("systemctl", "is-active", "systemd-resolved")
 		if err != nil || strings.TrimSpace(out) != "active" {
 			return false, fmt.Errorf("systemd-resolved 服务启动失败")
 		}
@@ -110,17 +111,17 @@ func (d *DnsManager) RevertDNS() {
 		return
 	}
 
-	if _, err := runCommandSudo("rm", "-f", dnsConfFile); err != nil {
+	if _, err := infra.CombinedAsRoot("rm", "-f", dnsConfFile); err != nil {
 		fmt.Printf("[DNS] 删除 DNS 配置文件失败: %v\n", err)
 		return
 	}
 	fmt.Printf("[DNS] 已删除 DNS 配置文件: %s\n", dnsConfFile)
 
-	if commandExists("systemctl") {
-		out, _ := runCommand("systemctl", "is-active", "systemd-resolved")
+	if infra.CommandExists("systemctl") {
+		out, _ := infra.Combined("systemctl", "is-active", "systemd-resolved")
 		if strings.TrimSpace(out) == "active" {
 			fmt.Println("[DNS] 重启 systemd-resolved 服务...")
-			runCommandSudo("systemctl", "restart", "systemd-resolved")
+			infra.CombinedAsRoot("systemctl", "restart", "systemd-resolved")
 			fmt.Println("[DNS] ✅ systemd-resolved 服务已重启")
 		}
 	}
@@ -128,14 +129,14 @@ func (d *DnsManager) RevertDNS() {
 
 // VerifyDNS 验证 DNS 解析
 func (d *DnsManager) VerifyDNS(dnsIP string) {
-	if !commandExists("nslookup") {
+	if !infra.CommandExists("nslookup") {
 		if debug {
 			fmt.Println("[DNS] nslookup 命令不可用，跳过 DNS 解析验证")
 		}
 		return
 	}
 
-	out, err := runCommand("nslookup", "kubernetes.default.svc.cluster.local", dnsIP)
+	out, err := infra.Combined("nslookup", "kubernetes.default.svc.cluster.local", dnsIP)
 	if err == nil && out != "" {
 		fmt.Println("[DNS] ✅ DNS 解析验证成功: kubernetes.default.svc.cluster.local")
 	} else {

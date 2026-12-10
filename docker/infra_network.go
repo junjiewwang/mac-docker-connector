@@ -1,6 +1,7 @@
 package main
 
 import (
+	"desktop-connector/internal/infra"
 	"fmt"
 	"net"
 	"os"
@@ -19,10 +20,10 @@ type BridgeInfo struct {
 // MinikubeInfo Minikube 集群信息
 type MinikubeInfo struct {
 	BridgeName  string `json:"bridge_name"`            // Minikube 网桥名称
-	ContainerIP string `json:"container_ip"`            // Minikube 容器 IP
-	Subnet      string `json:"subnet"`                  // 网桥子网
-	ServiceCIDR string `json:"service_cidr,omitempty"`  // Service CIDR
-	PodCIDR     string `json:"pod_cidr,omitempty"`      // Pod CIDR
+	ContainerIP string `json:"container_ip"`           // Minikube 容器 IP
+	Subnet      string `json:"subnet"`                 // 网桥子网
+	ServiceCIDR string `json:"service_cidr,omitempty"` // Service CIDR
+	PodCIDR     string `json:"pod_cidr,omitempty"`     // Pod CIDR
 }
 
 // kubectl 可用性检查：支持通过 SIGHUP 信号重置，以响应 minikube 就绪事件
@@ -60,7 +61,7 @@ func ResetKubectlCheck() {
 // doKubectlCheck 执行实际的 kubectl 可用性检查
 func doKubectlCheck() bool {
 	// 1. 检查 kubectl 命令是否存在
-	if !commandExists("kubectl") {
+	if !infra.CommandExists("kubectl") {
 		fmt.Println("[NETWORK] ⚠️ kubectl 未安装，K8s 相关功能不可用")
 		return false
 	}
@@ -74,7 +75,7 @@ func doKubectlCheck() bool {
 	}
 
 	// 3. 快速验证：执行 kubectl cluster-info 检查连通性
-	_, err := runCommand("kubectl", "cluster-info", "--request-timeout=3s")
+	_, err := infra.Combined("kubectl", "cluster-info", "--request-timeout=3s")
 	if err != nil {
 		fmt.Printf("[NETWORK] ⚠️ kubectl 不可用（cluster-info 失败: %v），K8s 相关功能已禁用\n", err)
 		return false
@@ -89,7 +90,7 @@ type NetworkInfoProvider struct{}
 
 // GetPhysicalInterface 获取物理网卡名称（默认路由的出接口）
 func (n *NetworkInfoProvider) GetPhysicalInterface() string {
-	out, err := runCommand("ip", "route")
+	out, err := infra.Combined("ip", "route")
 	if err != nil {
 		return ""
 	}
@@ -106,7 +107,7 @@ func (n *NetworkInfoProvider) GetDockerBridges() []BridgeInfo {
 	var bridges []BridgeInfo
 
 	// 获取所有 bridge 驱动网络 ID
-	out, err := runCommand("docker", "network", "ls", "-q", "--filter", "driver=bridge")
+	out, err := infra.Combined("docker", "network", "ls", "-q", "--filter", "driver=bridge")
 	if err != nil || strings.TrimSpace(out) == "" {
 		return bridges
 	}
@@ -122,7 +123,7 @@ func (n *NetworkInfoProvider) GetDockerBridges() []BridgeInfo {
 	args := append([]string{"docker", "network", "inspect"}, networkIDs...)
 	args = append(args, "--format", inspectFmt)
 
-	out, err = runCommand(args...)
+	out, err = infra.Combined(args...)
 	if err != nil {
 		return bridges
 	}
@@ -166,7 +167,7 @@ func (n *NetworkInfoProvider) GetDockerBridges() []BridgeInfo {
 // GetMinikubeInfo 获取 Minikube 信息（减少 docker 调用次数）
 func (n *NetworkInfoProvider) GetMinikubeInfo() *MinikubeInfo {
 	// 查找 minikube 容器
-	out, err := runCommand("docker", "ps", "--filter", "name=minikube", "--format", "{{.ID}}")
+	out, err := infra.Combined("docker", "ps", "--filter", "name=minikube", "--format", "{{.ID}}")
 	if err != nil {
 		return nil
 	}
@@ -176,7 +177,7 @@ func (n *NetworkInfoProvider) GetMinikubeInfo() *MinikubeInfo {
 	}
 
 	// 单次 inspect 获取 networkID 与 container IP
-	out, err = runCommand("docker", "inspect", containerID, "--format",
+	out, err = infra.Combined("docker", "inspect", containerID, "--format",
 		"{{range .NetworkSettings.Networks}}{{.NetworkID}}|{{.IPAddress}}{{end}}")
 	if err != nil || !strings.Contains(out, "|") {
 		return nil
@@ -191,7 +192,7 @@ func (n *NetworkInfoProvider) GetMinikubeInfo() *MinikubeInfo {
 	// 单次 network inspect 获取 bridge name 与 subnet
 	// 使用逗号分隔多个 IPAM Config（IPv4+IPv6 双栈场景）
 	inspectFmt := `{{index .Options "com.docker.network.bridge.name"}}|{{range $i, $c := .IPAM.Config}}{{if $i}},{{end}}{{$c.Subnet}}{{end}}`
-	out, err = runCommand("docker", "network", "inspect", networkID, "--format", inspectFmt)
+	out, err = infra.Combined("docker", "network", "inspect", networkID, "--format", inspectFmt)
 	if err != nil || !strings.Contains(out, "|") {
 		return nil
 	}
@@ -231,7 +232,7 @@ func (n *NetworkInfoProvider) GetMinikubeDNSIP() string {
 	}
 
 	for _, svcName := range []string{"kube-dns", "coredns"} {
-		out, err := runCommand("kubectl", "--request-timeout=3s", "get", "svc", "-n", "kube-system", svcName,
+		out, err := infra.Combined("kubectl", "--request-timeout=3s", "get", "svc", "-n", "kube-system", svcName,
 			"-o", "jsonpath={.spec.clusterIP}")
 		if err == nil {
 			dnsIP := strings.TrimSpace(out)
@@ -250,7 +251,7 @@ func (n *NetworkInfoProvider) GetExternalInterface() string {
 
 // InterfaceExists 检查网络接口是否存在
 func (n *NetworkInfoProvider) InterfaceExists(iface string) bool {
-	err := runCommandSilent("ip", "link", "show", iface)
+	err := infra.Silent("ip", "link", "show", iface)
 	return err == nil
 }
 
@@ -289,7 +290,7 @@ func (n *NetworkInfoProvider) getServiceCIDR() string {
 	}
 
 	for _, s := range strategies {
-		out, err := runCommand(s.args...)
+		out, err := infra.Combined(s.args...)
 		if err != nil || strings.TrimSpace(out) == "" {
 			continue
 		}
@@ -304,7 +305,7 @@ func (n *NetworkInfoProvider) getServiceCIDR() string {
 	}
 
 	// 备用方案：通过 kubernetes service IP 推断
-	out, err := runCommand("kubectl", "--request-timeout=3s", "get", "svc", "-n", "default", "kubernetes",
+	out, err := infra.Combined("kubectl", "--request-timeout=3s", "get", "svc", "-n", "default", "kubernetes",
 		"-o", "jsonpath={.spec.clusterIP}")
 	if err == nil {
 		serviceIP := strings.TrimSpace(out)
@@ -368,7 +369,7 @@ func (n *NetworkInfoProvider) getPodCIDR() string {
 		if debug {
 			fmt.Printf("[NETWORK] 尝试获取 Pod CIDR: %s...\n", s.name)
 		}
-		out, err := runCommand(s.args...)
+		out, err := infra.Combined(s.args...)
 		if err != nil || strings.TrimSpace(out) == "" {
 			continue
 		}

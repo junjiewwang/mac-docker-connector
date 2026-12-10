@@ -1,6 +1,7 @@
 package main
 
 import (
+	"desktop-connector/internal/infra"
 	"fmt"
 	"regexp"
 	"strings"
@@ -11,7 +12,7 @@ type RouteManager struct{}
 
 // RouteExists 检查路由是否存在
 func (r *RouteManager) RouteExists(network, gateway string) bool {
-	out, err := runCommand("ip", "route", "show")
+	out, err := infra.Combined("ip", "route", "show")
 	if err != nil {
 		return false
 	}
@@ -34,7 +35,7 @@ func (r *RouteManager) AddRoute(network, gateway string) (bool, error) {
 		return false, nil
 	}
 
-	_, err := runCommandSudo("ip", "route", "add", network, "via", gateway)
+	_, err := infra.CombinedAsRoot("ip", "route", "add", network, "via", gateway)
 	if err != nil {
 		return false, fmt.Errorf("添加路由失败: %s via %s => %v", network, gateway, err)
 	}
@@ -51,7 +52,7 @@ func (r *RouteManager) RemoveRoute(network, gateway string) (bool, error) {
 		return false, nil
 	}
 
-	_, err := runCommandSudo("ip", "route", "del", network, "via", gateway)
+	_, err := infra.CombinedAsRoot("ip", "route", "del", network, "via", gateway)
 	if err != nil {
 		return false, fmt.Errorf("删除路由失败: %s via %s => %v", network, gateway, err)
 	}
@@ -62,7 +63,7 @@ func (r *RouteManager) RemoveRoute(network, gateway string) (bool, error) {
 // GetRoutes 获取当前路由表，返回 map[destination]interface
 func (r *RouteManager) GetRoutes() map[string]string {
 	routes := make(map[string]string)
-	out, err := runCommand("route", "-n")
+	out, err := infra.Combined("route", "-n")
 	if err != nil {
 		return routes
 	}

@@ -41,6 +41,8 @@ func loadConfig(iface *water.Interface, init bool) *water.Interface {
 		return iface
 	}
 	defer fi.Close()
+	// Each read says all the config: a line taken out turns what it set off.
+	containerDNS, containerDNSPort = "", defaultContainerDNSPort
 	re := regexp.MustCompile(`^\s*(\w+\S+)(?:\s+(.*))?$`)
 	news := make(map[string]bool)
 	news1 := make(map[string]string)
@@ -92,6 +94,14 @@ func loadConfig(iface *water.Interface, init bool) *water.Interface {
 				}
 			case "pong":
 				pong = val == "on" || val == "true"
+			case "container-dns":
+				containerDNS = val
+			case "container-dns-port":
+				if v, err := dnsPort(val); err == nil {
+					containerDNSPort = v
+				} else {
+					logger.Warningf("%v", err)
+				}
 			case "expose":
 				restart := strings.Contains(val, "restart")
 				val = strings.Fields(val)[0]

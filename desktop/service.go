@@ -44,6 +44,7 @@ func (c *Connector) Start(s service.Service) error {
 func (c *Connector) Stop(s service.Service) error {
 	c.stop = true
 	go func() {
+		stopContainerDNS() // the resolver file goes before the tunnel does
 		clearRoutes()
 		if conn != nil {
 			conn.Close()
@@ -104,6 +105,7 @@ func (c *Connector) run() {
 			loader := func() {
 				timer = nil
 				loadConfig(iface, false)
+				reconcileContainerDNS() // the suffix, or the tunnel's address, may have changed
 			}
 			go func() {
 				for {
@@ -171,6 +173,8 @@ func (c *Connector) run() {
 	}
 	defer conn.Close()
 	logger.Infof("[UDP LISTENER] Successfully listening on %v", conn.LocalAddr())
+	// The tunnel's own address exists now: the containers' names can be served on it.
+	reconcileContainerDNS()
 
 	// 启动 HTTP Dashboard (TCP 同端口，与 UDP 互不冲突)
 	go startDashboard()
@@ -229,6 +233,8 @@ func (c *Connector) run() {
 			select {
 			case <-ticker.C:
 				if !c.stop {
+					// A start that failed (the address was not up yet, the port was taken) is tried again.
+					reconcileContainerDNS()
 					logger.Debugf("[HEALTH CHECK] Periodic network status check")
 					if cli == nil {
 						logger.Warningf("[HEALTH CHECK] No client connected - waiting for connection")

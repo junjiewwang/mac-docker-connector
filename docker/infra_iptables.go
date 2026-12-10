@@ -1,6 +1,7 @@
 package main
 
 import (
+	"desktop-connector/internal/infra"
 	"fmt"
 	"strings"
 	"sync"
@@ -134,7 +135,7 @@ func (m *IptablesManager) executeAddRule(r IptablesRule) bool {
 	args = append(args, "-A", r.Chain)
 	args = append(args, r.Rule...)
 
-	if _, err := runCommandSudo(args...); err != nil {
+	if _, err := infra.CombinedAsRoot(args...); err != nil {
 		fmt.Printf("[IPTABLES] 添加规则失败: %s => %v\n", r, err)
 		return false
 	}
@@ -158,7 +159,7 @@ func (m *IptablesManager) executeRemoveRule(r IptablesRule) bool {
 	args = append(args, "-D", r.Chain)
 	args = append(args, r.Rule...)
 
-	if _, err := runCommandSudo(args...); err != nil {
+	if _, err := infra.CombinedAsRoot(args...); err != nil {
 		fmt.Printf("[IPTABLES] 删除规则失败: %s => %v\n", r, err)
 		return false
 	}
@@ -179,7 +180,7 @@ func (m *IptablesManager) loadCache(table, chain string) {
 	}
 	args = append(args, "-S", chain)
 
-	out, err := runCommandSudo(args...)
+	out, err := infra.CombinedAsRoot(args...)
 	if err != nil {
 		m.cache[key] = ""
 		return
@@ -247,7 +248,7 @@ func (m *IptablesManager) Commit() BatchResult {
 		args = append(args, "-A", r.Chain)
 		args = append(args, r.Rule...)
 
-		if _, err := runCommandSudo(args...); err != nil {
+		if _, err := infra.CombinedAsRoot(args...); err != nil {
 			fmt.Printf("[IPTABLES] 添加规则失败: %s => %v\n", r, err)
 			result.Failed++
 			continue
@@ -314,7 +315,7 @@ func (m *IptablesManager) ListRules(table, chain string) ([]string, error) {
 	}
 	args = append(args, "-L", chain, "-n", "--line-numbers")
 
-	out, err := runCommandSudo(args...)
+	out, err := infra.CombinedAsRoot(args...)
 	if err != nil {
 		return nil, err
 	}

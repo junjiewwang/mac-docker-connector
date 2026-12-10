@@ -244,17 +244,6 @@ func (m *LinkManager) NonMkBridges() []BridgeInfo {
 	return result
 }
 
-// ParseLinkSpec 解析链路规格字符串，返回 (linkName, subLevel)
-// 例如: "internet" -> ("internet", "")
-//
-//	"host-k8s.service" -> ("host-k8s", "service")
-func ParseLinkSpec(spec string) (string, string) {
-	if idx := strings.Index(spec, "."); idx >= 0 {
-		return spec[:idx], spec[idx+1:]
-	}
-	return spec, ""
-}
-
 // AllLinkNames 获取所有合法的链路名称（含子层级）
 func (m *LinkManager) AllLinkNames() []string {
 	var names []string
@@ -315,9 +304,9 @@ func (m *LinkManager) rulesToStatus(rules []ruleInfo, st *LinkStatus) {
 		label := r.Label
 		if label == "" {
 			if r.Table == "filter" {
-				label = strings.Join(r.Rule[:minInt(4, len(r.Rule))], " ")
+				label = strings.Join(r.Rule[:min(4, len(r.Rule))], " ")
 			} else {
-				label = "NAT " + strings.Join(r.Rule[:minInt(4, len(r.Rule))], " ")
+				label = "NAT " + strings.Join(r.Rule[:min(4, len(r.Rule))], " ")
 			}
 		}
 		ruleType := "iptables"
@@ -326,12 +315,4 @@ func (m *LinkManager) rulesToStatus(rules []ruleInfo, st *LinkStatus) {
 		}
 		st.AppendCheckObserved(label, presence.Active(), ruleType, presence.Source())
 	}
-}
-
-// minInt Go 1.13 兼容的 min 函数
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

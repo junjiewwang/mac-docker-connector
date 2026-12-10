@@ -1,339 +1,261 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/songgao/water"
+	"desktop-connector/internal/dataplane"
+	"desktop-connector/internal/dockerapi"
+	"desktop-connector/internal/infra"
+	"desktop-connector/internal/tunnel"
 )
 
-// bufPool 复用 UDP 缓冲区，避免每次分配 + GC 压力
-var bufPool = sync.Pool{
-	New: func() interface{} {
-		b := make([]byte, 65535)
-		return &b
-	},
+// debug turns on the other files' verbose logs; it is set from -debug before
+// anything runs.
+var debug bool
+
+// tunnelMode serves the HTTP API the Mac side's control plane talks to; the
+// connector is in it with -mode service.
+const tunnelMode = "service"
+
+// inventoryTTL is how long a listing of the containers stands: the host asks
+// for it every few seconds, the containers change far more slowly.
+const inventoryTTL = 2 * time.Second
+
+// config is what the flags say.
+type config struct {
+	host          string // the server on the Mac, docker-connector
+	port          int
+	addr          string // this end's tunnel address, as a CIDR
+	mtu           int
+	heartbeatMs   int    // without traffic this long, a heartbeat is sent
+	mode          string // container, or service: with the HTTP API
+	httpPort      int    // of the HTTP API, on this end's tunnel address
+	dataplaneName string
+	allow         []string // destinations the host may reach
+	dockerSocket  string   // the daemon's socket, for container names; empty: none mounted
+	debug         bool
 }
 
-var (
-	// MTU maximum transmission unit
-	MTU       = 1400
-	debug     = false
-	host      = "host.docker.internal"
-	port      = 2511
-	addr      = "192.168.251.1/24"
-	heartbeat = 5000
-	chain     = "DOCKER-USER"
-	mode      = "container" // container | service
-	httpPort  = 2522        // VM HTTP API 端口
-	dnsSvr    *DNSServer
-)
-
-func init() {
-	flag.BoolVar(&debug, "debug", debug, "Provide debug info")
-	flag.IntVar(&MTU, "mtu", MTU, "network MTU")
-	flag.StringVar(&host, "host", host, "host to connect")
-	flag.IntVar(&port, "port", port, "port to connect")
-	flag.StringVar(&addr, "addr", addr, "virtual network address")
-	flag.StringVar(&chain, "chain", chain, "iptables chain name")
-	flag.IntVar(&heartbeat, "heartbeat", heartbeat, "heartbeat")
-	flag.StringVar(&mode, "mode", mode, "run mode: container or service")
-	flag.IntVar(&httpPort, "http-port", httpPort, "VM HTTP API port (service mode only)")
-}
-
-func runCmd(args string) string {
-	argv := strings.Split(args, " ")
-	cmd := exec.Command(argv[0], argv[1:]...)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return string(out)
+func parseConfig(args []string) (*config, error) {
+	cfg := &config{}
+	fs := flag.NewFlagSet("desktop-connector", flag.ContinueOnError)
+	fs.BoolVar(&cfg.debug, "debug", false, "Provide debug info")
+	fs.IntVar(&cfg.mtu, "mtu", dataplane.MTU, "network MTU")
+	fs.StringVar(&cfg.host, "host", "host.docker.internal", "host to connect")
+	fs.IntVar(&cfg.port, "port", 2511, "port to connect")
+	fs.StringVar(&cfg.addr, "addr", "192.168.251.1/24", "virtual network address")
+	fs.IntVar(&cfg.heartbeatMs, "heartbeat", 5000, "milliseconds without traffic before a heartbeat is sent")
+	fs.StringVar(&cfg.mode, "mode", "container", "run mode: container or service")
+	fs.IntVar(&cfg.httpPort, "http-port", 2522, "VM HTTP API port (service mode only)")
+	fs.StringVar(&cfg.dataplaneName, "dataplane", dataplane.NameTun, "data plane: tun (a kernel TUN device) or netstack (forwarded in user space: no NET_ADMIN, no /dev/net/tun)")
+	var allow string
+	fs.StringVar(&allow, "allow", "", "comma-separated IPv4 CIDRs the host may reach (netstack; with -mode service the desired state replaces them)")
+	fs.StringVar(&cfg.dockerSocket, "docker-socket", "", "the Docker socket, mounted into this container, to give the host container names (service mode)")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
 	}
-	fmt.Printf("command error => %s %v\n", args, err)
-	return ""
-}
-
-func iptables(a, i, o string) error {
-	// iptables -I DOCKER-USER -i br-net1 -o br-net2 -j ACCEPT
-	// iptables -I DOCKER-USER -i br-net2 -o br-net1 -j ACCEPT
-	fmt.Printf("iptables %s %s -i %s -o %s\n", a, chain, i, o)
-	cmd := exec.Command("iptables", a, chain, "-i", i, "-o", o, "-j", "ACCEPT")
-	return cmd.Run()
-}
-
-// domain dot `.` in dns query is replaced by the length of next domain part
-// such as `www.example.com` is converted to `www\x07example\x03com`
-// use iptable hex-string, the content is `www|07|example|03|com|`
-func hexDomain(s string) string {
-	vals := strings.Split(s, ".")
-	if len(vals) == 1 {
-		return s
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	var buf bytes.Buffer
-	if len(vals[0]) > 0 {
-		buf.WriteString(vals[0])
+	if cfg.dataplaneName != dataplane.NameTun && cfg.dataplaneName != dataplane.NameNetstack {
+		return nil, fmt.Errorf("-dataplane: %q is not %q or %q", cfg.dataplaneName, dataplane.NameTun, dataplane.NameNetstack)
 	}
-	buf.WriteString("|")
-	for i := 1; i < len(vals); i++ {
-		buf.WriteString(fmt.Sprintf("%02x", len(vals[i])))
-		buf.WriteString("|")
-		buf.WriteString(vals[i])
-		buf.WriteString("|")
+	if cfg.mode != "container" && cfg.mode != tunnelMode {
+		return nil, fmt.Errorf("-mode: %q is not \"container\" or \"service\"", cfg.mode)
 	}
-	return buf.String()
-}
-
-// rediect the dns query of the domain to specified ip
-// iptables -t nat -L PREROUTING -vn --line-number
-func rediectDns(domains []string, ip net.IP) error {
-	for _, domain := range domains {
-		act := "-I"
-		if domain[0] == '-' {
-			domain = domain[1:]
-			act = "-D"
-		} else {
-			argv := []string{"iptables", "-t", "nat", "-D", "PREROUTING", "-p", "udp", "--dport", "53",
-				"-m", "string", "--algo", "bm", "--hex-string", hexDomain(domain), "-j", "DNAT", "--to-destination", ip.String(),
-			}
-			fmt.Printf("clear dns => %v %v\n", strings.Join(argv, " "), exec.Command(argv[0], argv[1:]...).Run())
-		}
-		argv := []string{"iptables", "-t", "nat", act, "PREROUTING", "-p", "udp", "--dport", "53",
-			"-m", "string", "--algo", "bm", "--hex-string", hexDomain(domain), "-j", "DNAT", "--to-destination", ip.String(),
-		}
-		fmt.Printf("dns command => %s %v\n", strings.Join(argv, " "), exec.Command(argv[0], argv[1:]...).Run())
+	if cfg.mtu <= 0 || cfg.heartbeatMs <= 0 {
+		return nil, fmt.Errorf("-mtu and -heartbeat must be positive")
 	}
-	return nil
-}
-
-func applyLegacyControls(cmds []string, ip net.IP) {
-	if dnsSvr != nil {
-		dnsSvr.StartClear()
+	if cfg.port < 1 || cfg.port > 65535 || cfg.httpPort < 1 || cfg.httpPort > 65535 {
+		return nil, fmt.Errorf("-port and -http-port must be between 1 and 65535")
 	}
-	for _, val := range cmds {
-		vals := strings.Split(val, " ")
-		fmt.Printf("legacy control => %s\n", val)
-		switch vals[0] {
-		case "connect", "disconnect":
-			fmt.Printf("[LEGACY] ignore network rule control '%s' in single-control-plane mode\n", vals[0])
-		case "dns":
-			rediectDns(vals[1:], ip)
-		case "host":
-			if dnsSvr == nil {
-				dnsSvr = NewDnsServer()
-			}
-			dnsSvr.Add(strings.Join(vals[1:], " "))
+	for _, cidr := range strings.Split(allow, ",") {
+		if cidr = strings.TrimSpace(cidr); cidr != "" {
+			cfg.allow = append(cfg.allow, cidr)
 		}
 	}
-	if dnsSvr != nil {
-		dnsSvr.EndClear()
-		dnsSvr.Start(ip)
-	}
+	return cfg, nil
 }
 
 func main() {
-	flag.Parse()
-	if _, err := os.Stat("/dev/net"); err != nil {
-		os.Mkdir("/dev/net", os.ModePerm)
-		cmd := exec.Command("mknod", "/dev/net/tun", "c", "10", "200")
-		err = cmd.Run()
-		if err != nil {
-			fmt.Println(err)
-			os.Exit(1)
-		}
-	} else if _, err := os.Stat("/dev/net/tun"); err != nil {
-		cmd := exec.Command("mknod", "/dev/net/tun", "c", "10", "200")
-		err = cmd.Run()
-		if err != nil {
-			fmt.Println(err)
-			os.Exit(1)
-		}
-	}
-	config := water.Config{
-		DeviceType: water.TUN,
-	}
-	iface, err := water.New(config)
+	cfg, err := parseConfig(os.Args[1:])
 	if err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, "desktop-connector:", err)
+		os.Exit(2)
+	}
+	debug, infra.Debug = cfg.debug, cfg.debug
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg); err != nil && ctx.Err() == nil {
+		fmt.Fprintln(os.Stderr, "desktop-connector:", err)
+		stop()
 		os.Exit(1)
 	}
-	fmt.Printf("interface => %v\n", iface.Name())
-	args := fmt.Sprintf("%s link set dev %s up mtu %d qlen 100", "ip", iface.Name(), MTU)
-	argv := strings.Split(args, " ")
-	cmd := exec.Command(argv[0], argv[1:]...)
-	err = cmd.Run()
-	if err != nil {
-		fmt.Println(err)
-		os.Exit(1)
-	}
-	ip, subnet, _ := net.ParseCIDR(addr)
-	peer := net.IP(make([]byte, 4))
-	copy([]byte(peer), []byte(ip.To4()))
-	peer[3]++
-	args = fmt.Sprintf("%s addr add dev %s local %s peer %s", "ip", iface.Name(), ip, peer)
-	fmt.Printf("command => %s\n", args)
-	argv = strings.Split(args, " ")
-	cmd = exec.Command(argv[0], argv[1:]...)
-	err = cmd.Run()
-	if err != nil {
-		fmt.Println(err)
-		os.Exit(1)
-	}
-	args = fmt.Sprintf("%s route add %s via %s dev %s", "ip", subnet, peer, iface.Name())
-	fmt.Printf("command => %s\n", args)
-	argv = strings.Split(args, " ")
-	cmd = exec.Command(argv[0], argv[1:]...)
-	err = cmd.Run()
-	if err != nil {
-		fmt.Printf("invalid command => %s\n", args)
-		os.Exit(1)
-	}
-	// service 模式：启动 LinkManager + HTTP API
-	if mode == "service" {
-		localIP := extractLocalIP(addr)
-		if localIP == "" {
-			fmt.Printf("无法从 addr=%s 提取 local IP\n", addr)
-		} else {
-			linkMgr := NewLinkManager()
-			reconciler := NewAutoReconciler(linkMgr)
-			reconciler.Start()
-			httpServer := NewVMHTTPServer(linkMgr, reconciler, localIP, httpPort)
-			if err := httpServer.Start(); err != nil {
-				fmt.Printf("HTTP API 启动失败: %v（继续运行隧道）\n", err)
-			} else {
-				fmt.Printf("[MODE] service 模式已启动: HTTP API http://%s:%d\n", localIP, httpPort)
-			}
+}
 
-			// SIGHUP 信号处理：minikube 就绪后通过 systemctl reload 触发
-			// 重置 kubectl 可用性检查并立即执行一次 reconcile
-			sigHUP := make(chan os.Signal, 1)
-			signal.Notify(sigHUP, syscall.SIGHUP)
-			go func() {
-				for range sigHUP {
-					fmt.Println("[SIGNAL] 收到 SIGHUP，重置 kubectl 检查并触发 reconcile")
-					ResetKubectlCheck()
-					_ = reconciler.Reconcile("sighup-reload")
-				}
-			}()
+// run connects to the server on the Mac and forwards until ctx is done.
+func run(ctx context.Context, cfg *config) error {
+	addresses, err := tunnelAddresses(cfg.addr)
+	if err != nil {
+		return fmt.Errorf("-addr: %w", err)
+	}
+
+	// The service mode's API is on this end's tunnel address, which a TUN
+	// device serves; without one, the stack serves it on 127.0.0.1.
+	apiHost := addresses.localIP.String()
+	var dest *dataplane.Destinations
+	var dp dataplane.Dataplane
+	var reporter dataplane.Reporter
+	switch cfg.dataplaneName {
+	case dataplane.NameTun:
+		tun, err := dataplane.NewTun(dataplane.TunConfig{Local: addresses.localIP, Peer: addresses.peer, Subnet: addresses.subnet, MTU: cfg.mtu})
+		if err != nil {
+			return err
 		}
+		fmt.Printf("interface => %v\n", tun.Name())
+		dp, reporter = tun, tun
+	case dataplane.NameNetstack:
+		var localPorts []uint16
+		if cfg.mode == tunnelMode {
+			localPorts = []uint16{uint16(cfg.httpPort)}
+		}
+		stack, err := dataplane.NewNetstack(dataplane.NetstackConfig{
+			Local: addresses.local, Prefix: addresses.prefix, MTU: cfg.mtu,
+			LocalPorts: localPorts, Allowed: cfg.allow,
+		})
+		if err != nil {
+			return err
+		}
+		if why := stack.EchoOff(); why != "" {
+			fmt.Printf("[DATAPLANE] netstack: pings are not relayed (%s)\n", why)
+		}
+		fmt.Println("[DATAPLANE] netstack: sessions end here and are connected to their destinations locally")
+		dp, reporter, dest = stack, stack, stack.Destinations()
+		apiHost = "127.0.0.1"
+	}
+	defer dp.Close()
+
+	udp, err := tunnel.Dial(net.JoinHostPort(cfg.host, fmt.Sprint(cfg.port)))
+	if err != nil {
+		return fmt.Errorf("failed to dial %s:%d: %w", cfg.host, cfg.port, err)
+	}
+	defer udp.Close()
+	fmt.Printf("local => %s\n", udp.LocalAddr())
+	fmt.Printf("remote => %s:%d\n", cfg.host, cfg.port)
+	if err := udp.SendHello(); err != nil {
+		return fmt.Errorf("handshake with %s:%d: %w", cfg.host, cfg.port, err)
+	}
+	heartbeat := time.Duration(cfg.heartbeatMs) * time.Millisecond
+	go udp.KeepAlive(ctx, heartbeat, heartbeat)
+
+	in, out := make(chan []byte, 64), make(chan []byte, 512)
+	go dp.Run(ctx, in, out)
+	go send(ctx, udp, out)
+
+	controls := newLegacyControls(addresses.localIP)
+	if cfg.mode == tunnelMode {
+		linkMgr := NewLinkManager()
+		reconciler := NewAutoReconciler(linkMgr, dest)
+		reconciler.Start()
+		server := NewVMHTTPServer(linkMgr, reconciler, apiHost, cfg.httpPort, cfg.dataplaneName, reporter, dockerapi.NewInventory(cfg.dockerSocket, inventoryTTL))
+		if err := server.Start(); err != nil {
+			fmt.Printf("HTTP API 启动失败: %v（继续运行隧道）\n", err)
+		} else {
+			fmt.Printf("[MODE] service 模式已启动: HTTP API http://%s:%d\n", apiHost, cfg.httpPort)
+		}
+		// SIGHUP: minikube is up (systemctl reload): look again, now.
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() {
+			for range hup {
+				fmt.Println("[SIGNAL] 收到 SIGHUP，重置 kubectl 检查并触发 reconcile")
+				ResetKubectlCheck()
+				_ = reconciler.Reconcile("sighup-reload")
+			}
+		}()
 	} else {
 		fmt.Println("[MODE] container 模式（向后兼容，无 HTTP API）")
 	}
 
-	udpAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", host, port))
-	if err != nil {
-		fmt.Printf("invalid address => %s:%d\n", host, port)
-		os.Exit(1)
-	}
-	conn, err := net.DialUDP("udp", nil, udpAddr)
-	if err != nil {
-		fmt.Printf("failed to dial %s:%d => %s\n", host, port, err.Error())
-		os.Exit(1)
-	}
-	defer conn.Close()
-	fmt.Printf("local => %s\n", conn.LocalAddr())
-	fmt.Printf("remote => %s\n", conn.RemoteAddr())
-	conn.Write([]byte{0})
-	requested := make(chan bool, 1)
-	// lastActivity 记录最后数据活动时间，用于智能心跳
-	var lastActivity int64 = time.Now().UnixNano()
-	go func() {
-		bufPtr := bufPool.Get().(*[]byte)
-		buf := *bufPtr
-		defer bufPool.Put(bufPtr)
-		for {
-			n, err := iface.Read(buf)
-			if err != nil {
-				fmt.Printf("tun read error: %v\n", err)
-				continue
+recv:
+	for {
+		d, err := udp.Recv()
+		if err != nil {
+			if ctx.Err() != nil {
+				break recv
 			}
-			if debug {
-				fmt.Printf("[TUN->UDP] %d bytes\n", n)
+			fmt.Printf("failed read udp msg, error: %v\n", err)
+			time.Sleep(100 * time.Millisecond) // the socket fails: do not spin
+			continue
+		}
+		switch d.Kind {
+		case tunnel.Packet:
+			// The buffer is the tunnel's to reuse: the data plane keeps a copy.
+			select {
+			case <-ctx.Done():
+				break recv
+			case in <- append([]byte(nil), d.Packet...):
 			}
-			if _, err := conn.Write(buf[:n]); err != nil {
+		case tunnel.Control:
+			controls.apply(d.Commands())
+		}
+	}
+	<-ctx.Done()
+	return nil
+}
+
+// send writes what the data plane gives to the tunnel until ctx is done.
+func send(ctx context.Context, udp *tunnel.Conn, out <-chan []byte) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pkt := <-out:
+			if err := udp.SendPacket(pkt); err != nil && ctx.Err() == nil {
 				fmt.Printf("udp write error: %v\n", err)
 			}
-			atomic.StoreInt64(&lastActivity, time.Now().UnixNano())
-			select {
-			case requested <- true:
-			default:
-			}
-		}
-	}()
-	// 智能心跳：使用 Ticker 替代 time.After，并在有数据流时跳过心跳发送
-	go func() {
-		duration := time.Duration(time.Millisecond * time.Duration(heartbeat))
-		ticker := time.NewTicker(duration)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-requested:
-				continue
-			case <-ticker.C:
-				// 只有在无数据流时才发送心跳
-				last := time.Unix(0, atomic.LoadInt64(&lastActivity))
-				if time.Since(last) >= duration {
-					conn.Write([]byte{0})
-					if debug {
-						fmt.Printf("[HEARTBEAT] sent (idle for %v)\n", time.Since(last).Round(time.Millisecond))
-					}
-				} else if debug {
-					fmt.Printf("[HEARTBEAT] skipped (last activity %v ago)\n", time.Since(last).Round(time.Millisecond))
-				}
-			}
-		}
-	}()
-	dataPtr := bufPool.Get().(*[]byte)
-	data := *dataPtr
-	defer bufPool.Put(dataPtr)
-	for {
-		n, err := conn.Read(data)
-		if err != nil {
-			fmt.Println("failed read udp msg, error: " + err.Error())
-		}
-		if _, err := iface.Write(data[:n]); err != nil {
-			if data[0] == 1 {
-				var l int = 0
-				l += int(data[1]) << 8
-				l += int(data[2])
-				var buf = make([]byte, l)
-				var pos = n - 3
-				copy(buf, data[3:n])
-				// 控制包分片接收：添加 500ms 超时，避免永久阻塞
-				for pos < l {
-					conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-					if n, err = conn.Read(data); err != nil {
-						if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-							fmt.Printf("control fragment timeout: received %d/%d bytes\n", pos, l)
-						} else {
-							fmt.Println("failed read udp msg, error: " + err.Error())
-						}
-						break
-					}
-					copy(buf[pos:], data[:n])
-					pos += n
-				}
-				// 恢复无超时限制
-				conn.SetReadDeadline(time.Time{})
-				if pos >= l && l > 0 {
-					applyLegacyControls(strings.Split(string(buf), ","), ip)
-				}
-			} else {
-				fmt.Printf("tun write error: %v\n", err)
-			}
-		}
-		atomic.StoreInt64(&lastActivity, time.Now().UnixNano())
-		select {
-		case requested <- true:
-		default:
 		}
 	}
+}
+
+// tunnelAddresses reads -addr: this end's tunnel address and its network,
+// the host's address at the other end of the point-to-point link, and the
+// device's forms of the same for the kernel data plane.
+func tunnelAddresses(cidr string) (a tunnelAddress, err error) {
+	localIP, subnet, err := net.ParseCIDR(cidr)
+	if err != nil || localIP.To4() == nil {
+		return tunnelAddress{}, fmt.Errorf("%q: %w (an IPv4 CIDR is wanted)", cidr, err)
+	}
+	localIP = localIP.To4()
+	local, _ := netip.AddrFromSlice(localIP)
+	local = local.Unmap() // AddrFromSlice gives an IPv4-mapped IPv6 address
+	ones, _ := subnet.Mask.Size()
+	// The host's address: the other end of the link.
+	peer := net.IP(append([]byte(nil), localIP...))
+	peer[3]++
+	return tunnelAddress{
+		local:   local,
+		prefix:  netip.PrefixFrom(local, ones).Masked(),
+		localIP: localIP,
+		subnet:  subnet,
+		peer:    peer,
+	}, nil
+}
+
+// tunnelAddress is what -addr says, for both data planes.
+type tunnelAddress struct {
+	local   netip.Addr // as the stack takes it
+	prefix  netip.Prefix
+	localIP net.IP // as the TUN device takes it
+	subnet  *net.IPNet
+	peer    net.IP
 }

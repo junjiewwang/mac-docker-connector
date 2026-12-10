@@ -8,6 +8,53 @@
 $ docker run -it -d --net host --cap-add NET_ADMIN --restart always --name desktop-connector wenjunxiao/desktop-docker-connector
 ```
 
+### Data plane
+
+By default the connector creates a `tun` device and the kernel forwards the
+packets, which needs `NET_ADMIN` and `/dev/net/tun`, and is subject to the
+engine's forwarding firewall. With `-dataplane netstack` a user-space network
+stack ends the TCP, UDP and ICMP sessions itself and connects to each
+container from the connector process: no capability beyond the default ones
+and no `tun` device are needed.
+
+```bash
+# service mode: the host decides which networks may be reached (the same API the host already polls)
+$ docker run -it -d --net host --restart always --name desktop-connector \
+    wenjunxiao/desktop-docker-connector desktop-connector -mode service -dataplane netstack
+
+# container mode: the reachable networks are given on the command line
+$ docker run -it -d --net host --restart always --name desktop-connector \
+    wenjunxiao/desktop-docker-connector desktop-connector -dataplane netstack \
+    -allow 172.17.0.0/16,172.18.0.0/16,172.19.0.0/16
+```
+
+- Every destination is denied until it is allowed: in service mode by the
+  host's desired state, in container mode by `-allow`. A denied destination
+  gets no answer at all.
+- With `netstack` the HTTP API (`-http-port`, default 2522) is served on
+  `127.0.0.1` inside the container and on the tunnel address, for the host.
+- `GET /api/dataplane/status` reports the data plane, the allowed networks and
+  its counters.
+- Pings are relayed through the connector's ICMP socket: the raw one, or the
+  unprivileged ping one where the process has no `NET_RAW`. Where neither can
+  be opened, pings go unanswered and TCP and UDP are not affected.
+- The image's entry point is the binary: to pass flags, name it first.
+- `-addr` must be the host's tunnel network, or packets to the connector's
+  own address are dropped as destinations it does not have. `-addr` defaults
+  to `192.168.251.1/24`, which must match the host; otherwise pass the host's.
+- **Container names on the host**: mount the daemon's socket and say where it
+  is, and the connector lists the running containers for the host, which
+  resolves `<container>.<suffix>` and `<service>.<project>.<suffix>` (Compose)
+  to their addresses:
+
+  ```bash
+  -v /var/run/docker.sock:/var/run/docker.sock:ro -docker-socket /var/run/docker.sock
+  ```
+
+  The listing is read from the socket, read-only; the socket is not mounted
+  and names are not resolved. On the host side, set the suffix in its config
+  with `container-dns <suffix>` (see its README). `GET /api/docker/containers`
+  shows the listing as the host reads it.
 ## Compile
 
 ### Docker

@@ -63,6 +63,34 @@ pong on
 EOF
 ```
 
+### Container names
+
+  Reach a container by name, on any port and any protocol, instead of by its
+  address. The connector resolves `<container>.<suffix>` and, for Compose,
+  `<service>.<project>.<suffix>`, to the container's address; the data goes
+  through the tunnel as for an address. Pick the suffix:
+```bash
+$ cat <<EOF >> "$(brew --prefix)/etc/docker-connector.conf"
+container-dns docker
+EOF
+```
+  The connector then serves DNS for that suffix on the tunnel's own address,
+  port 53534 by default (`container-dns-port <port>` to set it), and writes
+  `/etc/resolver/<suffix>` to send the suffix's queries there (the file
+  carries a `docker-connector:container-dns` marker, and is removed when the
+  service stops; a file of the same name that is not this one's is left
+  alone). Take the line out, and names stop being resolved.
+
+  Port 53 is no default: on macOS the system's own resolver listens on it on
+  every address at once, and binding it on the tunnel's address fails. A port
+  above 1023 needs no privilege, and `/etc/resolver` names a port.
+
+  The VM side must run in service mode with the daemon's socket mounted, or
+  there are no names to give: `-v /var/run/docker.sock:/var/run/docker.sock:ro`
+  and `-docker-socket /var/run/docker.sock` (see the `docker/` README). A
+  name resolves 10 seconds after its container comes and goes; a container on
+  the host network has no address and no name.
+
 ### Hosts
 
   A simple DNS server for docker containers, which use the hosts file and filtered by domain suffix,

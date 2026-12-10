@@ -39,7 +39,10 @@ func (s *DNSServer) Start(ip net.IP) error {
 func (s *DNSServer) run(ip net.IP) {
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: 53})
 	if err != nil {
-		panic(err)
+		// Port 53 is taken, or not this process's to bind: the host entries
+		// go unanswered; the tunnel is not the process's to lose.
+		fmt.Printf("dns listen failed: %v\n", err)
+		return
 	}
 	fmt.Printf("dns listen => %v\n", conn.LocalAddr())
 	defer conn.Close()
