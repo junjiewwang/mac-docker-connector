@@ -56,6 +56,7 @@ type ConnectorStatus struct {
 	UDPPort         int    `json:"udp_port"`
 	ClientConnected bool   `json:"client_connected"`
 	ClientAddr      string `json:"client_addr"`
+	ClientLastSeen  string `json:"client_last_seen,omitempty"`
 	TUNInterface    string `json:"tun_interface"`
 	PeerIP          string `json:"peer_ip"`
 	LocalIP         string `json:"local_ip"`
@@ -126,7 +127,12 @@ func startDashboard() {
 		mux.HandleFunc("/api/config/proxy", handleAPIConfigProxy)
 		mux.HandleFunc("/api/config/basic", handleAPIConfigBasic)
 		mux.HandleFunc("/api/config/discover", handleAPIConfigDiscover)
-		mux.HandleFunc("/api/config/vm-link", handleAPIConfigVMLink)
+		mux.HandleFunc("/api/config/container-dns", handleAPIConfigContainerDNS)
+		mux.HandleFunc("/api/containers", handleAPIContainers)
+		mux.HandleFunc("/api/container-dns/status", handleAPIContainerDNSStatus)
+
+		// 前端静态资源（编译期内嵌）
+		mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(dashboardAssets()))))
 
 		// VM 反向代理 — /api/vm/* → http://peerIP:2522/api/*
 		registerVMProxy(mux)
@@ -170,7 +176,12 @@ func handleDashboardPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(dashboardHTML))
+	page, err := dashboardFiles.ReadFile("dashboard/index.html")
+	if err != nil {
+		http.Error(w, "dashboard unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Write(page)
 }
 
 // handleAPIStatus 返回综合状态
@@ -227,11 +238,9 @@ func getConnectorStatus() ConnectorStatus {
 		status.Uptime = formatDuration(time.Since(dashboardStartTime))
 	}
 
-	// 客户端连接
-	if cli != nil {
-		status.ClientConnected = true
-		status.ClientAddr = cli.String()
-	}
+	// 客户端连接：只有近期收到过数据报才算在线；client_addr 保留最后已知
+	// 地址，便于排查对端端口或地址族变化。
+	status.ClientConnected, status.ClientAddr, status.ClientLastSeen = clientSession()
 
 	// Peer IP
 	if peer != nil {

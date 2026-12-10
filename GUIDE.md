@@ -494,7 +494,8 @@ docker exec mac-connector iptables -L FORWARD -n
 ### 使用示例
 
 ```bash
-# 查看连接状态
+# 查看连接状态：client_connected 表示 15 秒内有入站数据报；
+# client_addr 是最后已知对端地址（可能是 IPv4 或 [::1]），client_last_seen 是最后入站时间
 curl -s http://localhost:2511/api/status | jq
 
 # 路由校验
@@ -506,10 +507,10 @@ curl -s http://localhost:2511/api/vm/links | jq '.links[] | {name, status, desir
 # 查看收敛状态
 curl -s http://localhost:2511/api/vm/reconcile/status | jq
 
-# 通过单控制面更新期望状态
+# 通过单控制面更新期望状态（netstack 按 routes 确定可访问的目的网段）
 curl -X PUT http://localhost:2511/api/vm/desired-state \
   -H 'Content-Type: application/json' \
-  -d '{"vm_links":["host-docker","internet"]}' | jq
+  -d '{"routes":[{"network":"172.17.0.0/16"}]}' | jq
 
 # SSE 实时监听（Ctrl+C 退出）
 curl -N http://localhost:2511/api/vm/links/stream

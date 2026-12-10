@@ -55,7 +55,7 @@ func handleExpose() {
 					logger.Debugf("not supported")
 				}
 			}
-			if _, err := conn.WriteToUDP(data[:n], cli); err != nil {
+			if err := tunnel.write(data[:n], cli); err != nil {
 				logger.Warningf("udp write error: %v\n", err)
 			}
 		} else if data[0] == 1 {

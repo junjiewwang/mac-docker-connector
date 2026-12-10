@@ -19,16 +19,6 @@ var (
 
 const desiredStateSyncInterval = 30 * time.Second
 
-var supportedVMLinks = map[string]bool{
-	"internet":           true,
-	"host-docker":        true,
-	"host-k8s.service":   true,
-	"host-k8s.pod":       true,
-	"docker-k8s.service": true,
-	"docker-k8s.pod":     true,
-	"docker-docker":      true,
-}
-
 type DesiredRoute struct {
 	Network string `json:"network"`
 	Expose  bool   `json:"expose,omitempty"`
@@ -41,19 +31,10 @@ type DesiredIptablesPair struct {
 }
 
 type DesiredNetworkState struct {
-	Routes        []DesiredRoute         `json:"routes"`
-	IptablesPairs []DesiredIptablesPair  `json:"iptables_pairs"`
-	VMLinks       []string               `json:"vm_links"`
-	GeneratedAt   string                 `json:"generated_at"`
-	Source        string                 `json:"source,omitempty"`
-}
-
-func normalizeVMLinkName(raw string) string {
-	name := strings.TrimSpace(raw)
-	if supportedVMLinks[name] {
-		return name
-	}
-	return ""
+	Routes        []DesiredRoute        `json:"routes"`
+	IptablesPairs []DesiredIptablesPair `json:"iptables_pairs"`
+	GeneratedAt   string                `json:"generated_at"`
+	Source        string                `json:"source,omitempty"`
 }
 
 func normalizeCIDRString(raw string) string {
@@ -130,17 +111,6 @@ func buildDesiredNetworkState() (*DesiredNetworkState, error) {
 		return !state.IptablesPairs[i].Connect && state.IptablesPairs[j].Connect
 	})
 
-	linkSet := make(map[string]bool)
-	for _, link := range cfg.VMLinks {
-		name := normalizeVMLinkName(link.Name)
-		if name == "" || linkSet[name] {
-			continue
-		}
-		linkSet[name] = true
-		state.VMLinks = append(state.VMLinks, name)
-	}
-	sort.Strings(state.VMLinks)
-
 	return state, nil
 }
 
@@ -192,11 +162,11 @@ func syncDesiredState(reason string) error {
 		if vmResp.Message == "" {
 			vmResp.Message = "VM 收敛失败"
 		}
-		return fmt.Errorf(vmResp.Message)
+		return fmt.Errorf("%s", vmResp.Message)
 	}
 
 	lastDesiredStateSyncTime = time.Now()
-	logger.Infof("[DESIRED-STATE] 已同步到 VM: reason=%s routes=%d pairs=%d vm_links=%d", reason, len(state.Routes), len(state.IptablesPairs), len(state.VMLinks))
+	logger.Infof("[DESIRED-STATE] 已同步到 VM: reason=%s routes=%d pairs=%d", reason, len(state.Routes), len(state.IptablesPairs))
 	return nil
 }
 
@@ -217,43 +187,3 @@ func syncDesiredStateIfStale(reason string) {
 	}
 }
 
-func handleAPIConfigVMLink(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name string `json:"name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, map[string]interface{}{"ok": false, "message": "无效的请求体"})
-		return
-	}
-
-	name := normalizeVMLinkName(req.Name)
-	if name == "" {
-		writeJSON(w, map[string]interface{}{"ok": false, "message": "不支持的 VM 链路名称"})
-		return
-	}
-
-	switch r.Method {
-	case http.MethodPost:
-		if vmLinks[name] {
-			writeJSON(w, map[string]interface{}{"ok": false, "message": fmt.Sprintf("VM 链路 %s 已存在", name)})
-			return
-		}
-		if err := addConfigLine("vm-link " + name); err != nil {
-			writeJSON(w, map[string]interface{}{"ok": false, "message": err.Error()})
-			return
-		}
-		syncDesiredStateAsync("api-config-vm-link-add")
-		writeJSON(w, map[string]interface{}{"ok": true, "message": fmt.Sprintf("VM 链路 %s 已加入自动收敛配置，热加载将在 2 秒内生效", name)})
-	case http.MethodDelete:
-		if err := removeConfigLine(func(key, value string) bool {
-			return key == "vm-link" && normalizeVMLinkName(value) == name
-		}); err != nil {
-			writeJSON(w, map[string]interface{}{"ok": false, "message": err.Error()})
-			return
-		}
-		syncDesiredStateAsync("api-config-vm-link-delete")
-		writeJSON(w, map[string]interface{}{"ok": true, "message": fmt.Sprintf("VM 链路 %s 已移出自动收敛配置，热加载将在 2 秒内生效", name)})
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
-}

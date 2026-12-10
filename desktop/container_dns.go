@@ -60,56 +60,6 @@ type containerListing struct {
 	Error      string            `json:"error"`
 }
 
-// names is what each name under the suffix resolves to, as of the last
-// listing.
-type names struct {
-	suffix string // the domain's labels, "docker"
-	mu     sync.RWMutex
-	byName map[string][][4]byte // every address of a name, for a service of several containers
-}
-
-func newNames(suffix string) *names {
-	return &names{suffix: suffix, byName: map[string][][4]byte{}}
-}
-
-func (n *names) key(labels ...string) string {
-	return strings.ToLower(strings.Join(append(labels, n.suffix), "."))
-}
-
-// replace takes the listing as what the names resolve to now.
-func (n *names) replace(listing []containerRecord) {
-	m := make(map[string][][4]byte)
-	for _, c := range listing {
-		address := c.Address // the VM picked it in a routed network
-		if address == "" && len(c.Addresses) > 0 {
-			address = c.Addresses[0] // a VM that picks none: the first
-		}
-		ip := net.ParseIP(address).To4()
-		if ip == nil {
-			continue // on the host network, or gone between the listing and now
-		}
-		var four [4]byte
-		copy(four[:], ip)
-		m[n.key(c.Name)] = [][4]byte{four}
-		if c.Service != "" && c.Project != "" {
-			key := n.key(c.Service, c.Project)
-			m[key] = append(m[key], four) // a service of several containers keeps every address
-		}
-	}
-	n.mu.Lock()
-	n.byName = m
-	n.mu.Unlock()
-}
-
-// resolve gives the addresses of a name, without its trailing dot and in any
-// case, or says it is nobody's.
-func (n *names) resolve(name string) ([][4]byte, bool) {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	addresses, ok := n.byName[strings.ToLower(name)]
-	return addresses, ok
-}
-
 // dnsDomain reads the config's suffix, "docker" or ".docker", as the labels
 // of a domain. It refuses what cannot name a domain, and .local, which is
 // mDNS's on macOS.
@@ -168,17 +118,18 @@ func fetchContainers(url string) (containerListing, error) {
 // interval, until ctx is done. A listing that cannot be had leaves the names
 // as they were: the containers did not vanish because the VM was a moment
 // unreachable.
-func syncContainers(ctx context.Context, names *names, url string, every time.Duration) {
+func syncContainers(ctx context.Context, state *containerState, url string, every time.Duration) {
 	list := func() {
 		listing, err := fetchContainers(url)
 		if err != nil {
 			logger.Debugf("[CONTAINER-DNS] 容器清单取不到，沿用上一份: %v", err)
+			state.noteFailure(err)
 			return
 		}
 		if !listing.OK {
 			logger.Warningf("[CONTAINER-DNS] VM 端列不出容器，沿用最后一次成功的清单: %s", listing.Error)
 		}
-		names.replace(listing.Containers)
+		state.replace(listing.Containers, listing.Error)
 	}
 	list()
 	ticker := time.NewTicker(every)
@@ -303,7 +254,7 @@ func aRecord(address [4]byte) []byte {
 
 // answer answers one query, or says nothing should be sent: a malformed one, or
 // one that is not a question, gets no answer at all rather than a wrong one.
-func (n *names) answer(pkt []byte) []byte {
+func (n *containerState) answer(pkt []byte) []byte {
 	q, err := parseQuery(pkt)
 	if err != nil || q.flags&0x7800 == 0x0800 {
 		return nil
@@ -325,14 +276,14 @@ func (n *names) answer(pkt []byte) []byte {
 // dnsServer answers the queries of the names, over UDP and TCP, at an
 // address. The names are not owned: a listing may replace them any time.
 type dnsServer struct {
-	names  *names
+	state  *containerState
 	udp    *net.UDPConn
 	tcp    net.Listener
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-func startDNSServer(address string, names *names) (*dnsServer, error) {
+func startDNSServer(address string, state *containerState) (*dnsServer, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", address)
 	if err != nil {
 		return nil, err
@@ -352,7 +303,7 @@ func startDNSServer(address string, names *names) (*dnsServer, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &dnsServer{names: names, udp: udp, tcp: tcp, cancel: cancel}
+	s := &dnsServer{state: state, udp: udp, tcp: tcp, cancel: cancel}
 	s.wg.Add(2)
 	go s.serveUDP(ctx)
 	go s.serveTCP(ctx)
@@ -370,7 +321,7 @@ func (s *dnsServer) serveUDP(ctx context.Context) {
 			}
 			continue
 		}
-		if reply := s.names.answer(buf[:n]); reply != nil {
+		if reply := s.state.answer(buf[:n]); reply != nil {
 			_, _ = s.udp.WriteToUDP(reply, from)
 		}
 	}
@@ -407,7 +358,7 @@ func (s *dnsServer) serveConn(conn net.Conn) {
 		if _, err := io.ReadFull(conn, pkt); err != nil {
 			return
 		}
-		reply := s.names.answer(pkt)
+		reply := s.state.answer(pkt)
 		if reply == nil {
 			continue
 		}
@@ -494,8 +445,8 @@ type containerDNSService struct {
 }
 
 func startContainerDNS(domain, address, url string, every time.Duration) (*containerDNSService, error) {
-	names := newNames(domain)
-	server, err := startDNSServer(address, names)
+	state := newContainerState(domain)
+	server, err := startDNSServer(address, state)
 	if err != nil {
 		return nil, err
 	}
@@ -509,12 +460,14 @@ func startContainerDNS(domain, address, url string, every time.Duration) (*conta
 	service.wg.Add(1)
 	go func() {
 		defer service.wg.Done()
-		syncContainers(ctx, names, url, every)
+		syncContainers(ctx, state, url, every)
 	}()
+	currentContainerState.Store(state)
 	return service, nil
 }
 
 func (s *containerDNSService) stop() {
+	currentContainerState.Store(nil)
 	s.cancel()
 	s.server.Close()
 	if err := s.resolver.remove(); err != nil {
@@ -533,7 +486,9 @@ var (
 // where the VM lists its containers, or none of them when the tunnel is down.
 func reconcileContainerDNS() {
 	suffix, address, url := "", "", ""
-	if conn != nil && !localIP.Equal(net.IPv4zero) {
+	connected := tunnel != nil && !localIP.Equal(net.IPv4zero)
+	containerDNSRuntime.noteTunnel(connected)
+	if connected {
 		suffix = containerDNS
 		address = net.JoinHostPort(localIP.String(), strconv.Itoa(containerDNSPort))
 		url = fmt.Sprintf("http://%s:%d/api/docker/containers", peer, vmHTTPPort)
@@ -559,20 +514,26 @@ func reconcileDNS(suffix, address, url string) {
 	if err != nil {
 		if suffix != "" {
 			logger.Warningf("[CONTAINER-DNS] 配置的 container-dns %q 不用: %v", suffix, err)
+			containerDNSRuntime.noteState(false, err.Error())
+		} else {
+			containerDNSRuntime.noteState(false, "")
 		}
 		stop()
 		return
 	}
 	if running != nil && running.domain == domain && running.address == address {
+		containerDNSRuntime.noteState(true, "")
 		return
 	}
 	stop()
 	service, err := startContainerDNS(domain, address, url, containerDNSSync)
 	if err != nil {
 		logger.Warningf("[CONTAINER-DNS] 启动失败，.%s 的名字暂不解析（稍后再试）: %v", domain, err)
+		containerDNSRuntime.noteState(false, err.Error())
 		return
 	}
 	containerDNSServiceRunning = service
+	containerDNSRuntime.noteState(true, "")
 	logger.Infof("[CONTAINER-DNS] 解析 .%s 下的容器名: %s 上的 DNS，%s 指向它", domain, address, service.resolver.path())
 }
 

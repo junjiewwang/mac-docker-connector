@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Docker Connector · 链路控制台</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='80'>🐳</text></svg>">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="app" id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">◈</span>
+      <div>
+        <div class="brand-name">DOCKER CONNECTOR</div>
+        <div class="brand-sub">链路控制台 / NETSTACK CONSOLE</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="live" aria-hidden="true"></span>
+      <span class="muted" id="lastUpdate">--</span>
+      <button class="btn" data-act="refresh">刷新</button>
+    </div>
+  </header>
+  <div class="body">
+    <nav class="rail" role="tablist" aria-label="主导航">
+      <div class="rail-kicker">01 / 视图</div>
+      <button class="nav-btn active" role="tab" aria-selected="true" data-tab="routes">
+        <span class="nav-no">01</span><span class="nav-name">路由</span><span class="nav-hint">Routes</span>
+      </button>
+      <button class="nav-btn" role="tab" aria-selected="false" data-tab="config">
+        <span class="nav-no">02</span><span class="nav-name">配置</span><span class="nav-hint">Configuration</span>
+      </button>
+      <button class="nav-btn" role="tab" aria-selected="false" data-tab="containers">
+        <span class="nav-no">03</span><span class="nav-name">容器</span><span class="nav-hint">Containers</span>
+      </button>
+      <div class="rail-foot">
+        <div class="rail-kicker">VM</div>
+        <div id="vmStatus" aria-live="polite">--</div>
+      </div>
+    </nav>
+    <main class="main">
+      <section class="signal" id="signal" aria-label="数据面信号带"></section>
+      <div class="workspace">
+        <div class="view" id="view" role="tabpanel" aria-label="当前视图"></div>
+        <aside class="diagnostics" id="diagnostics" aria-label="数据面诊断"></aside>
+      </div>
+    </main>
+  </div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="sr-only" id="announcer" aria-live="polite"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

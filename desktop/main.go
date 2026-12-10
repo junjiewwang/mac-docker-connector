@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/kardianos/service"
@@ -15,13 +14,11 @@ import (
 
 var (
 	logger *logging.Logger
-	conn   *net.UDPConn
+	tunnel *tunnelSocket
 	cli    *net.UDPAddr
 	peer   net.IP
 	expose *net.UDPConn
 	subnet *net.IPNet
-	// TmpPeer peer tmp file
-	TmpPeer = ""
 	// MTU maximum transmission unit
 	MTU            = 1400
 	host           = "127.0.0.1"
@@ -32,7 +29,6 @@ var (
 	routes         = make(map[string]bool)
 	tokens         = make(map[string]string)
 	iptables       = make(map[string]bool)
-	vmLinks        = make(map[string]bool)
 	logLevel       = "INFO"
 	sessions       = make(map[uint64]*net.UDPAddr)
 	localIP        = net.IP(make([]byte, 4))
@@ -45,7 +41,6 @@ var (
 )
 
 func init() {
-	TmpPeer = filepath.Join(os.TempDir(), "desktop-docker-connector.peer")
 	logging.SetLevel(logging.INFO, "vpn")
 	logger = logging.MustGetLogger("vpn")
 	flag.IntVar(&MTU, "mtu", MTU, "mtu")

@@ -272,10 +272,12 @@ $ curl http://localhost:2511/api/vm/links
 # 获取收敛状态
 $ curl http://localhost:2511/api/vm/reconcile/status
 
-# 更新期望 VM 链路
+# 更新期望路由（netstack 数据面按这些网段转发）
 $ curl -X PUT http://localhost:2511/api/vm/desired-state \
   -H 'Content-Type: application/json' \
-  -d '{"vm_links":["host-docker","internet"]}'
+  -d '{"routes":[{"network":"172.17.0.0/16"}]}'
+
+# /api/vm/links 与 vm_links 只适用于旧的 tun 数据面
 ```
 
 ## 项目结构

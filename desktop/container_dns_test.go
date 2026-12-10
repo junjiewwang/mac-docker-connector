@@ -15,6 +15,10 @@ import (
 	"time"
 )
 
+// replaceListing is the no-warning form a listing normally has; the dashboard's
+// warning comes from the VM's own error field.
+func (s *containerState) replaceListing(listing []containerRecord) { s.replace(listing, "") }
+
 func ips(addresses [][4]byte) string {
 	out := []string{}
 	for _, a := range addresses {
@@ -29,8 +33,8 @@ func listingOf(containers ...containerRecord) []byte {
 }
 
 func TestNamesResolveTheContainerAndItsComposeService(t *testing.T) {
-	n := newNames("docker")
-	n.replace([]containerRecord{
+	n := newContainerState("docker")
+	n.replaceListing([]containerRecord{
 		{Name: "DB", Address: "172.19.0.9"}, // uppercase, as someone named it
 		{Name: "shop-api-1", Service: "api", Project: "shop", Address: "172.20.0.5"},
 		{Name: "shop-api-2", Service: "api", Project: "shop", Address: "172.20.0.6"},
@@ -58,8 +62,8 @@ func TestNamesResolveTheContainerAndItsComposeService(t *testing.T) {
 }
 
 func TestNamesLeaveOutWhatCannotBeResolved(t *testing.T) {
-	n := newNames("docker")
-	n.replace([]containerRecord{
+	n := newContainerState("docker")
+	n.replaceListing([]containerRecord{
 		{Name: "on-host"}, // the host network: no address
 		{Name: "bad", Address: "nope", Addresses: []string{"nope"}},                // nothing to parse
 		{Name: "v6only", Address: "fd00::5"},                                       // IPv6 is not forwarded
@@ -72,7 +76,7 @@ func TestNamesLeaveOutWhatCannotBeResolved(t *testing.T) {
 			t.Errorf("%s: %q, found %t; want %q", name, ips(got), found, want)
 		}
 	}
-	n.replace(nil) // a listing without the container ends its name
+	n.replaceListing(nil) // a listing without the container ends its name
 	if got, found := n.resolve("old-vm.docker"); found {
 		t.Errorf("after a listing without it: %v; want nobody", ips(got))
 	}
@@ -142,8 +146,8 @@ func readReply(t *testing.T, q, reply []byte) (rcode uint16, addresses []string)
 }
 
 func TestAnswersGiveTheAddressesOfAKnownNameAndNothingOfAnUnknownOne(t *testing.T) {
-	n := newNames("docker")
-	n.replace([]containerRecord{
+	n := newContainerState("docker")
+	n.replaceListing([]containerRecord{
 		{Name: "db", Address: "172.17.0.3"},
 		{Name: "web-1", Service: "web", Project: "shop", Address: "172.19.0.5"},
 		{Name: "web-2", Service: "web", Project: "shop", Address: "172.19.0.6"},
@@ -172,8 +176,8 @@ func TestAnswersGiveTheAddressesOfAKnownNameAndNothingOfAnUnknownOne(t *testing.
 
 // What is not one well-formed question gets no answer: a wrong one is worse.
 func TestWhatIsNotOneQuestionGetsNoAnswer(t *testing.T) {
-	n := newNames("docker")
-	n.replace([]containerRecord{{Name: "db", Address: "172.17.0.3"}})
+	n := newContainerState("docker")
+	n.replaceListing([]containerRecord{{Name: "db", Address: "172.17.0.3"}})
 	known := query("db.docker", typeA)
 	twoQuestions := append([]byte(nil), known...)
 	binary.BigEndian.PutUint16(twoQuestions[4:6], 2) // with only one in the message
@@ -196,8 +200,8 @@ func TestWhatIsNotOneQuestionGetsNoAnswer(t *testing.T) {
 }
 
 func TestDNSServerAnswersOverUDPAndTCP(t *testing.T) {
-	n := newNames("docker")
-	n.replace([]containerRecord{{Name: "db", Address: "172.17.0.3"}})
+	n := newContainerState("docker")
+	n.replaceListing([]containerRecord{{Name: "db", Address: "172.17.0.3"}})
 	s, err := startDNSServer("127.0.0.1:0", n)
 	if err != nil {
 		t.Fatal(err)

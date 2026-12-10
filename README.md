@@ -281,10 +281,12 @@ $ curl http://localhost:2511/api/vm/links
 # Get reconcile status
 $ curl http://localhost:2511/api/vm/reconcile/status
 
-# Update desired VM links
+# Update the desired routes (the netstack data plane forwards to these)
 $ curl -X PUT http://localhost:2511/api/vm/desired-state \
   -H 'Content-Type: application/json' \
-  -d '{"vm_links":["host-docker","internet"]}'
+  -d '{"routes":[{"network":"172.17.0.0/16"}]}'
+
+# /api/vm/links and vm_links are only for the legacy tun data plane
 ```
 
 ## Project Structure

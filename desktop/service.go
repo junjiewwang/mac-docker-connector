@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -26,9 +24,6 @@ var bufPool = sync.Pool{
 		return &b
 	},
 }
-
-// lastHeartbeat 记录最后一次收到心跳的时间（UnixNano），用于超时检测
-var lastHeartbeat int64
 
 type Connector struct {
 	iface *water.Interface
@@ -46,9 +41,10 @@ func (c *Connector) Stop(s service.Service) error {
 	go func() {
 		stopContainerDNS() // the resolver file goes before the tunnel does
 		clearRoutes()
-		if conn != nil {
-			conn.Close()
+		if tunnel != nil {
+			tunnel.close()
 		}
+		clearClient()
 		if c.iface != nil {
 			c.iface.Close()
 		}
@@ -161,18 +157,15 @@ func (c *Connector) run() {
 			iface = setup(localIP, peer, subnet)
 		}
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", host, port))
-	if err != nil {
-		logger.Fatalf("invalid address => %s:%d", host, port)
-	}
-	// 监听
-	conn, err = net.ListenUDP("udp", udpAddr)
+	// 监听 IPv4/IPv6 回环（或 host 指定的地址）
+	var err error
+	tunnel, err = listenTunnel(host, port)
 	if err != nil {
 		logger.Fatalf("failed to listen %s:%d => %s", host, port, err.Error())
 		return
 	}
-	defer conn.Close()
-	logger.Infof("[UDP LISTENER] Successfully listening on %v", conn.LocalAddr())
+	defer tunnel.close()
+	logger.Infof("[UDP LISTENER] Successfully listening on %v", tunnel.addrs())
 	// The tunnel's own address exists now: the containers' names can be served on it.
 	reconcileContainerDNS()
 
@@ -193,24 +186,15 @@ func (c *Connector) run() {
 		logger.Warningf("[TUN INTERFACE] No TUN interface bound - running in proxy mode only")
 	}
 
-	// 客户端连接信息
-	if cliAddr == "" {
-		logger.Infof("[CLIENT] Looking for saved peer info in %s", TmpPeer)
-		if tmp, err := ioutil.ReadFile(TmpPeer); err == nil {
-			if cli, err = net.ResolveUDPAddr("udp", string(tmp)); err == nil {
-				logger.Infof("[CLIENT] Loaded saved peer: %v", cli)
-			} else {
-				logger.Warningf("[CLIENT] Failed to parse saved peer address '%s': %v", string(tmp), err)
-			}
-		} else {
-			logger.Infof("[CLIENT] No saved peer info found, waiting for client connection")
-		}
-	} else {
+	// 对端地址由心跳或数据报确定；不从上次运行恢复，避免把陈旧端口当作在线客户端。
+	if cliAddr != "" {
 		if cli, err = net.ResolveUDPAddr("udp", cliAddr); err == nil {
-			logger.Infof("[CLIENT] Using configured peer: %v", cli)
+			logger.Infof("[CLIENT] Using configured peer: %v（收到首个数据报后才算在线）", cli)
 		} else {
 			logger.Warningf("[CLIENT] Failed to parse configured peer address '%s': %v", cliAddr, err)
 		}
+	} else {
+		logger.Infof("[CLIENT] 等待客户端心跳或数据报确定对端地址")
 	}
 
 	// 输出当前配置状态
@@ -236,18 +220,14 @@ func (c *Connector) run() {
 					// A start that failed (the address was not up yet, the port was taken) is tried again.
 					reconcileContainerDNS()
 					logger.Debugf("[HEALTH CHECK] Periodic network status check")
-					if cli == nil {
-						logger.Warningf("[HEALTH CHECK] No client connected - waiting for connection")
+					if !clientConnected() {
+						logger.Warningf("[HEALTH CHECK] No client connected - waiting for a datagram")
+						if last := lastActivity.Load(); last > 0 {
+							logger.Warningf("[HEALTH CHECK] No packet from client for %v (last: %v)",
+								time.Since(time.Unix(0, last)).Round(time.Second), time.Unix(0, last).Format("15:04:05"))
+						}
 					} else {
 						logger.Debugf("[HEALTH CHECK] Client connected: %v", cli)
-						// 心跳超时检测：如果 15 秒内没收到心跳，告警
-						last := atomic.LoadInt64(&lastHeartbeat)
-						if last > 0 {
-							silence := time.Since(time.Unix(0, last))
-							if silence > 15*time.Second {
-								logger.Warningf("[HEARTBEAT] No heartbeat from client for %v (last: %v)", silence.Round(time.Second), time.Unix(0, last).Format("15:04:05"))
-							}
-						}
 					}
 					if iface == nil {
 						logger.Warningf("[HEALTH CHECK] TUN interface not available")
@@ -297,7 +277,7 @@ func (c *Connector) run() {
 				continue
 			}
 
-			if _, err := conn.WriteToUDP(buf[:n], cli); err != nil {
+			if err := tunnel.write(buf[:n], cli); err != nil {
 				logger.Warningf("[TUN->UDP] UDP write error to client %v: %v\n", cli, err)
 				continue
 			}
@@ -305,28 +285,19 @@ func (c *Connector) run() {
 		}
 	}()
 	var lastCli string
-	var n int
-	dataPtr := bufPool.Get().(*[]byte)
-	data := *dataPtr
-	defer bufPool.Put(dataPtr)
-	logger.Infof("[UDP LISTENER] Starting UDP packet processing loop, listening on %v", conn.LocalAddr())
+	logger.Infof("[UDP LISTENER] Starting UDP packet processing loop, listening on %v", tunnel.addrs())
 
-	for {
-		n, cli, err = conn.ReadFromUDP(data)
-		if err != nil {
-			if c.stop {
-				break
-			}
-			logger.Warning("failed read udp msg, error: " + err.Error())
+	for pkt := range tunnel.packets() {
+		n, data := pkt.n, pkt.data
+		cli = pkt.from // the global: writes to the client use this address
+		noteClientActivity()
+		if n == 0 {
 			continue
 		}
-
 		logger.Debugf("[UDP->TUN] Received %d bytes from client %v", n, cli)
 
 		// 处理心跳包
 		if data[0] == 0 && n == 1 {
-			// 记录心跳时间（用于超时检测）
-			atomic.StoreInt64(&lastHeartbeat, time.Now().UnixNano())
 			if lastCli == cli.String() {
 				logger.Debugf("[HEARTBEAT] Client heartbeat => %v", cli)
 			} else {
@@ -336,13 +307,6 @@ func (c *Connector) run() {
 					logger.Infof("[CLIENT] Client change from %s to %v", lastCli, cli)
 				}
 				lastCli = cli.String()
-				if cliAddr == "" {
-					if err := ioutil.WriteFile(TmpPeer, []byte(lastCli), 0644); err != nil {
-						logger.Warningf("[CLIENT] Failed to save peer info: %v", err)
-					} else {
-						logger.Debugf("[CLIENT] Saved peer info to %s", TmpPeer)
-					}
-				}
 				logger.Infof("[CONFIG] Sending legacy DNS/hosts controls to new client %v", cli)
 				sendLegacyControls(cli, hosts)
 			}
@@ -422,15 +386,17 @@ func logNetworkDiagnostics(iface *water.Interface) {
 	}
 
 	// 检查UDP连接状态
-	if conn != nil {
-		logger.Infof("[DIAGNOSTICS] ✓ UDP listener is active on: %v", conn.LocalAddr())
+	if tunnel != nil {
+		logger.Infof("[DIAGNOSTICS] ✓ UDP listener is active on: %v", tunnel.addrs())
 	} else {
 		logger.Warningf("[DIAGNOSTICS] ✗ UDP listener is not available")
 	}
 
 	// 检查客户端连接状态
-	if cli != nil {
-		logger.Infof("[DIAGNOSTICS] ✓ Client connected: %v", cli)
+	if connected, addr, lastSeen := clientSession(); connected {
+		logger.Infof("[DIAGNOSTICS] ✓ Client connected: %v (last seen %s)", addr, lastSeen)
+	} else if addr != "" {
+		logger.Warningf("[DIAGNOSTICS] ✗ Client stale: %v (last seen %s)", addr, lastSeen)
 	} else {
 		logger.Warningf("[DIAGNOSTICS] ✗ No client connected")
 	}
@@ -541,7 +507,7 @@ func sendLegacyControls(cli *net.UDPAddr, hosts string) {
 		copy(merged[3:], tmp[:firstChunkSize])
 
 		logger.Debugf("[CONTROL] Sending merged header+data: %d bytes (header: 3, data: %d)", len(merged), firstChunkSize)
-		if _, err := conn.WriteToUDP(merged, cli); err != nil {
+		if err := tunnel.write(merged, cli); err != nil {
 			logger.Warningf("[CONTROL] Failed to send merged packet to %v: %v", cli, err)
 			return
 		}
@@ -551,7 +517,7 @@ func sendLegacyControls(cli *net.UDPAddr, hosts string) {
 		for i := firstChunkSize; i < l; i += MTU {
 			chunkSize := min(i+MTU, l) - i
 			logger.Debugf("[CONTROL] Sending chunk %d: %d bytes (offset %d-%d)", chunks+1, chunkSize, i, i+chunkSize-1)
-			if _, err := conn.WriteToUDP(tmp[i:min(i+MTU, l)], cli); err != nil {
+			if err := tunnel.write(tmp[i:min(i+MTU, l)], cli); err != nil {
 				logger.Warningf("[CONTROL] Failed to send chunk %d to %v: %v", chunks+1, cli, err)
 				return
 			}
