@@ -318,6 +318,29 @@ do_stop_service() {
 }
 
 # ============================================================
+# 以“写临时文件再改名”的方式落盘一个文件
+# ============================================================
+# 用法: stage_and_move <源文件> <目标> <权限>
+#
+# 不能对目标原地 cp：目标正被进程映射时（例如 IDE 拉起的 `docker-connector mcp`
+# 子进程），原地覆盖之后执行这个文件的进程会卡死在 dyld，守护进程再也起不来
+# （2026-12-11 实际发生，见 lessons-learned 第 13f 节）。临时文件写在同一目录，
+# 改名是原子的：路径指向新 inode，仍在运行的旧进程继续用旧 inode。
+stage_and_move() {
+    local src="$1" dst="$2" mode="$3"
+    local tmp="${dst}.new.$$"
+
+    if ! run_cmd sudo cp "$src" "$tmp"; then
+        return 1
+    fi
+    if run_cmd sudo chmod "$mode" "$tmp" && run_cmd sudo mv -f "$tmp" "$dst"; then
+        return 0
+    fi
+    run_cmd sudo rm -f "$tmp"
+    return 1
+}
+
+# ============================================================
 # 替换二进制文件
 # ============================================================
 do_replace_binary() {
@@ -338,12 +361,11 @@ do_replace_binary() {
     if [ -f "$BREW_BIN" ]; then
         local bak="${BREW_BIN}.bak"
         log_info "备份当前二进制: ${bak}"
-        run_cmd sudo cp "$BREW_BIN" "$bak"
+        stage_and_move "$BREW_BIN" "$bak" 755
     fi
 
-    # 复制新的二进制
-    run_cmd sudo cp "$source" "$BREW_BIN"
-    run_cmd sudo chmod 755 "$BREW_BIN"
+    # 换上新二进制：改名而不是原地覆盖，原因见 stage_and_move
+    stage_and_move "$source" "$BREW_BIN" 755
 
     if [ "$DRY_RUN" = false ]; then
         local size
