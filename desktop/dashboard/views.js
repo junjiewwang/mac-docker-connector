@@ -69,6 +69,7 @@ export function topologyData(rules, options = []) {
       .map(p => `  → ${canonicalCIDR(p.to)}：${SHORT_STATE[p.state] || '未检验'}`);
     return {
       cidr, index: String(i + 1).padStart(2, '0'), position: position(i, cidrs.length),
+      effective: effective.has(cidr), source: o?.source || '', bridge: o?.label || '',
       detail: [`网段 ${cidr}`, `来源：${o?.source || '—'}${o?.label ? ` (${o.label})` : ''}`,
         `VM 放行：${effective.has(cidr) ? '已生效' : '未生效'}`, `规则：+ ${plus} / − ${related.length - plus}`,
         ...(dirs.length ? ['方向检验：', ...dirs] : [])].join('\n'),
@@ -114,13 +115,21 @@ function topology(rules, options = []) {
     Object.entries(SHORT_STATE).map(([k, v]) =>
       `<span title="${esc(v)}"><i class="lg dot state-${esc(k)}"></i></span>`).join('') +
     `<span>状态色点见边标签；hover 看详情，点击边复测</span></div>`;
+  const rail = `<aside class="topo-rail" aria-hidden="true">` +
+    `<div class="topo-rail-kicker">SUBNETS / ${esc(String(data.nodes.length).padStart(2, '0'))}</div>` +
+    `<ol class="topo-rail-list">` + data.nodes.map(n =>
+      `<li class="topo-rail-row" data-cidr="${esc(n.cidr)}" title="${esc(n.detail)}">` +
+      `<i class="rail-dot${n.effective ? ' is-effective' : ''}"></i>` +
+      `<span class="rail-index">${esc(n.index)}</span>` +
+      `<span class="rail-cidr">${esc(n.cidr)}</span></li>`).join('') + `</ol></aside>`;
   const summary = data.nodes.map(n => `${n.index} ${n.cidr}`).join('；') +
     '。' + data.edges.map(e => `${e.from} → ${e.to}：${e.label}`).join('；');
-  return `<div class="topo">` +
+  return `<div class="topo-host"><div class="topo">` +
     `<div class="topo-canvas" id="topoCanvas" tabindex="0" role="img" aria-label="子网互通拓扑图：${esc(summary)}"></div>` +
+    rail +
     `<ul class="sr-only">${data.nodes.map(n => `<li>${esc(n.index)} ${esc(n.cidr)}</li>`).join('')}` +
     `${data.edges.map(e => `<li>${esc(e.from)} → ${esc(e.to)}：${esc(e.label)}</li>`).join('')}</ul>` +
-    legend + `</div>`;
+    legend + `</div></div>`;
 }
 
 export function renderConfig() {

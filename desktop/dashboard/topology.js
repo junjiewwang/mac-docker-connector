@@ -7,6 +7,7 @@ import { stable } from './core.js';
 let cy = null;
 let tooltip = null;
 let container = null;
+let rail = null;
 let onReprobe = () => {};
 let signature = '';
 let anchor = null;
@@ -17,8 +18,9 @@ const cssVar = name => getComputedStyle(document.documentElement).getPropertyVal
 
 function elementsOf(data) {
   const nodes = data.nodes.map(n => ({
-    data: { id: n.cidr, label: n.cidr, index: n.index, detail: n.detail },
+    data: { id: n.cidr, label: n.index, index: n.index, detail: n.detail },
     position: n.position,
+    classes: n.effective ? 'vm-effective' : '',
   }));
   const edges = data.edges.map(e => ({
     data: {
@@ -32,21 +34,23 @@ function elementsOf(data) {
 
 function styleOf() {
   const surface = cssVar('--surface'), surface2 = cssVar('--surface-2');
-  const line = cssVar('--line'), text = cssVar('--text'), dim = cssVar('--text-dim');
+  const dim = cssVar('--text-dim');
   const signal = cssVar('--signal'), caution = cssVar('--caution');
   const fault = cssVar('--fault'), faint = cssVar('--text-faint');
   return [
     {
       selector: 'node',
       style: {
-        'shape': 'round-rectangle', 'label': 'data(label)',
-        // IPv4 CIDRs are at most 18 chars, i.e. 119px in this monospace font.
-        'width': 128, 'height': 34,
-        'background-color': surface2, 'border-color': line, 'border-width': 1,
-        'color': text, 'font-family': 'IBM Plex Mono, monospace', 'font-size': 11,
-        'text-valign': 'center', 'text-halign': 'center',
+        // A dot plus a small index; the CIDR lives in the fixed right-hand rail.
+        'shape': 'ellipse', 'label': 'data(label)',
+        'width': 12, 'height': 12,
+        'background-color': surface2, 'border-color': faint, 'border-width': 2,
+        'color': dim, 'font-family': 'IBM Plex Mono, monospace', 'font-size': 9,
+        'text-valign': 'bottom', 'text-halign': 'center', 'text-margin-y': 5,
       },
     },
+    { selector: 'node.vm-effective', style: { 'background-color': signal, 'border-color': signal } },
+    { selector: 'node.is-active', style: { 'border-width': 3, 'border-color': signal } },
     {
       selector: 'edge',
       style: {
@@ -126,6 +130,19 @@ function hideTooltip() {
   if (container) container.removeAttribute('aria-describedby');
 }
 
+// The rail is markup owned by views.js; this module only finds it and toggles
+// its highlight classes. No graph state is duplicated here.
+function findRail() {
+  return container?.closest('.topo')?.querySelector('.topo-rail') || null;
+}
+
+function setActive(cidr) {
+  if (cy) cy.nodes().removeClass('is-active');
+  if (cidr && cy) cy.getElementById(cidr).addClass('is-active');
+  rail?.querySelectorAll('.topo-rail-row').forEach(row =>
+    row.classList.toggle('is-active', !!cidr && row.dataset.cidr === cidr));
+}
+
 // A collapsible rail changes the container width without changing the data.
 // Refit deterministically so the graph stays centred after a layout change.
 function reflow() {
@@ -136,18 +153,27 @@ function reflow() {
 }
 
 function bind(c) {
-  const onKey = e => { if (e.key === 'Escape') hideTooltip(); };
+  const onKey = e => { if (e.key === 'Escape') { hideTooltip(); setActive(null); } };
   const onReflow = () => placeTooltip();
+  const onRailOver = e => setActive(e.target.closest?.('.topo-rail-row')?.dataset.cidr || null);
+  const onRailOut = () => setActive(null);
   document.addEventListener('keydown', onKey);
   window.addEventListener('scroll', onReflow, true);
   window.addEventListener('resize', onReflow);
+  rail?.addEventListener('mouseover', onRailOver);
+  rail?.addEventListener('mouseout', onRailOut);
   listeners = [
     () => document.removeEventListener('keydown', onKey),
     () => window.removeEventListener('scroll', onReflow, true),
     () => window.removeEventListener('resize', onReflow),
+    () => rail?.removeEventListener('mouseover', onRailOver),
+    () => rail?.removeEventListener('mouseout', onRailOut),
   ];
-  c.on('mouseover', 'node,edge', e => showTooltip(e.target));
-  c.on('mouseout', 'node,edge', hideTooltip);
+  c.on('mouseover', 'node,edge', e => {
+    showTooltip(e.target);
+    setActive(e.target.isNode() ? e.target.id() : null);
+  });
+  c.on('mouseout', 'node,edge', () => { hideTooltip(); setActive(null); });
   c.on('tap', 'edge[?reprobe]', e => onReprobe(e.target.data('from'), e.target.data('to')));
   c.on('position', 'node', onReflow);
 }
@@ -160,6 +186,7 @@ function destroy() {
   hideTooltip();
   if (cy) { cy.destroy(); cy = null; }
   container = null;
+  rail = null;
   signature = '';
 }
 
@@ -175,6 +202,7 @@ export function syncTopology(el, data, reprobe) {
   if (!cy || container !== el) {
     destroy();
     container = el;
+    rail = findRail();
     cy = cytoscape({
       container: el,
       elements,
@@ -189,6 +217,7 @@ export function syncTopology(el, data, reprobe) {
     observer.observe(el);
   } else {
     hideTooltip();
+    rail = findRail();
     cy.elements().remove();
     cy.add(elements);
     cy.layout({ name: 'preset', fit: true, padding: 22, animate: false }).run();

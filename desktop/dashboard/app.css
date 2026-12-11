@@ -333,10 +333,35 @@ table.roster td { word-break: normal; overflow-wrap: anywhere; }
 .empty-title { font-family: var(--font-head); font-size: 18px; font-weight: 600; color: var(--text); }
 .empty-hint { font-family: var(--mono); font-size: 11px; color: var(--text-dim); margin-top: 8px; line-height: 1.7; }
 
-/* 子网互通拓扑：Cytoscape.js 画布 + 挂在 body 上的浮层 tooltip */
-.topo { margin: 10px 0 12px; padding: 10px; background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+/* 子网互通拓扑：Cytoscape.js 画布 + 固定宽高的右侧索引栏 + body 上的浮层 tooltip */
+.topo-host { container-type: inline-size; }
+.topo {
+  display: grid; grid-template-columns: minmax(0, 1fr) 168px; gap: 10px;
+  margin: 10px 0 12px; padding: 10px; background: var(--surface-2);
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+}
 .topo-canvas { width: 100%; height: 180px; display: block; }
 .topo-canvas:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+.topo-rail {
+  display: flex; flex-direction: column; min-width: 0; height: 180px; padding: 6px 7px;
+  background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+}
+.topo-rail-kicker { font: 10px var(--font-head); letter-spacing: .1em; text-transform: uppercase; color: var(--text-faint); margin-bottom: 5px; }
+.topo-rail-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.topo-rail-row { display: flex; align-items: center; gap: 6px; height: 22px; min-height: 22px; padding: 0 4px; border-radius: 4px; font: 10px var(--mono); color: var(--text-dim); white-space: nowrap; }
+.topo-rail-row.is-active { background: var(--surface-hover); color: var(--text); }
+.rail-dot { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--text-faint); background: var(--surface-2); }
+.rail-dot.is-effective { background: var(--signal); border-color: var(--signal); }
+.rail-index { font-size: 9px; color: var(--text-faint); }
+.rail-cidr { overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+/* A narrow panel (drawer open, or a narrow window) stacks the rail below the
+   graph. Its own width decides this, not the viewport: the config view is a
+   two-column grid on wide screens and one column on narrow ones. */
+@container (max-width: 500px) {
+  .topo { grid-template-columns: minmax(0, 1fr); }
+  .topo-rail { height: auto; max-height: 110px; }
+  .topo-rail-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .topo-tooltip {
   position: fixed; top: 0; left: 0; z-index: 40; width: max-content;
   max-width: 280px; max-height: 180px; overflow: auto;
@@ -347,7 +372,7 @@ table.roster td { word-break: normal; overflow-wrap: anywhere; }
   pointer-events: none; scrollbar-width: thin; scrollbar-color: var(--line) transparent;
 }
 .topo-tooltip[hidden] { display: none; }
-.topo-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-top: 8px; font-family: var(--mono); font-size: 10px; color: var(--text-dim); }
+.topo-legend { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-top: 8px; font-family: var(--mono); font-size: 10px; color: var(--text-dim); }
 .topo-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .lg { width: 18px; border-top: 2px solid var(--text-faint); }
 .lg.bi { border-color: var(--signal); }
