@@ -646,3 +646,115 @@ Mac 只听 IPv4；VM 的单向心跳进不来，Mac 又从 `TmpPeer` 读回旧�
 - 方案 B（真单向）仍未做；`+` 仍表示双向、`−` 表示 netstack 网关下不生效。
 
 > 交接文档见 `handoff-dashboard.md`；本轮实施后的状态以其“当前状态”一节为准。
+
+## 第十一轮：拓扑节点改小圆点 + 右侧子网索引栏（2026-12-11）
+
+### 需求
+
+拓扑图的节点改成小圆点，右侧用小圆点指向具体子网，优化展示。用户确认的两项：
+
+1. **固定索引栏 + 引导线**：图内节点为小圆点，右侧固定宽度索引栏每行一个同色小圆点 +
+   序号 + CIDR，低对比度引导线把图内圆点连到对应行。
+   （引导线在用户看过效果后被否掉并删除，见下文「反馈修正」；索引栏与 hover 高亮保留。）
+2. **圆点表示 VM 放行状态**：已放行用 `--signal` 实心，未生效用 `--text-faint` 空心；
+   右侧索引栏同色。边状态色语义不变。
+
+### 取证与约束
+
+- 现状节点 `round-rectangle` 128×34、CIDR 直接作 label（`desktop/dashboard/topology.js:40-49`）；
+  `preset` 坐标由 `desktop/dashboard/views.js:59-63` 给出；边样式与状态色在
+  `topology.js:50-77`；tooltip 与 `ResizeObserver` 在 `topology.js:80-136,188-190`。
+- 骨架是 `.topo` + `#topoCanvas` + `sr-only` 列表 + 图例（`views.js:106-124`），
+  画布 180px（`app.css:338`），线上实测 506×180。
+- **历史约束**：第八轮就是 `r=8` 小圆点 + 右侧 180px 常驻栏（本文档 474-505 行），
+  第十轮因右侧文字列 hover 挤变形而删掉（557-635 行，验收明确「无右侧文字列」）。
+  本轮右侧栏必须固定宽高、hover 只切类名不写文字，详情继续用浮层 tooltip。
+
+### 设计规格
+
+以下引导线部分已被「反馈修正」取代，保留作决策过程的历史记录；其余规格仍生效。
+
+- 沿用「仪表化技术海图」深色基调与现有 token（`app.css:23-51`），不引入新字体/依赖，
+  不动 vendored Cytoscape 与 `//go:embed` 资产。
+- `.topo` 改两列 `minmax(0,1fr) 168px`：左列相对定位含画布与 `svg.topo-leaders`
+  （绝对定位、`pointer-events:none`、`aria-hidden`），右列 `.topo-rail` 固定宽高、行 22px、超出滚动。
+- 图内节点 `ellipse` 12px、2px 边框，旁 9px 序号；CIDR 标签去掉。边样式、`fit`、
+  `minZoom/maxZoom` 不变。
+- 引导线用 SVG 覆盖层，不往 Cytoscape 加假节点/假边：起点
+  `cy.getElementById(cidr).renderedPosition()`，终点取栏内圆点 `getBoundingClientRect()`
+  减画布 rect；在 `reflow()` 与栏滚动时重画；节点 >6 时关闭引导线。
+- 数据只在 `topologyData()` 一处补 `effective`/来源/网桥名，节点配色与索引栏共用；
+  `topology()` 只产 markup，`topology.js` 自己取栏与覆盖层，`regions.js`/`app.js` 不改。
+- 联动：hover 双向高亮、Escape 清理；`esc()` 转义、`aria-label` 与 `sr-only` 等价文本保留。
+
+### 实施进展
+
+- [x] **S1**：`views.js` 的 `topologyData()` 补 `effective`/`source`/`bridge`；`topology()`
+      产出 `.topo-host > .topo`（画布 + 索引栏 + `sr-only` + 图例 + `svg.topo-leaders`），
+      索引栏 `<li>` 带 `data-cidr` 与 `title`（来源/VM 放行/规则数/方向检验），全部插值走 `esc()`；
+      `app.css` 两列 168px、栏行 22px；`topology.js` 节点改 `ellipse` 12px + 9px 序号，
+      `node.vm-effective` 用 `--signal`，其余空心 `--text-faint`。
+- [x] **S2**：`topology.js` 新增 `railParts()`、`setActive()`、`drawLeaders()`；引导线是
+      `.topo` 上的 SVG 覆盖层（`pointer-events:none`、`aria-hidden`），起点
+      `renderedPosition()`、终点栏内圆点 rect 相对 `.topo` 的坐标，三次贝塞尔；
+      `reflow()`（`ResizeObserver`）、栏 `scroll` 捕获、结构渲染后都会重画；
+      节点 >6 或栏堆叠时不画；监听在 `destroy()` 里注销。
+- [x] **S3**：hover 图内节点/栏行双向高亮（`.is-active`/`.dim` 类名，不改尺寸与文字）、
+      Escape 清理；`aria-label`、`sr-only` 等价文本、右栏 `aria-hidden` 保留。
+- [x] **实测发现并修掉一个缺陷**：`container-type: inline-size` 原本放在 `.topo` 自己身上，
+      `@container` 里改不了容器自身的 `grid-template-columns`（只有栏高变了、两列没变）。
+      改为外层 `.topo-host` 作为容器，`.topo` 成为后代；阈值 500px。
+
+### 验证证据（本地预览：真实前端模块 + 线上 API 快照 + 注入 2 / 7 个节点）
+
+- **两列布局**（1500×900、诊断抽屉收起）：画布 330×180、栏 168×180，
+  2 条引导线端点分别落在栏内两个圆点（x=367，y=47/69）；S1 截图确认小圆点、
+  `01/02` 序号、两条分离的曲线与状态标签。
+- **抽屉展开**（`.panel-grid` 每列 433px）：容器查询生效，`.topo-host` 391px 时上下堆叠，
+  画布 369px、栏两列 54px、引导线 0 条 —— 避开了 191px 画布压小边标签的问题。
+- **零位移**：hover 栏行前后 `#view` 高 595.109375、`scrollHeight` 1371、
+  `bodyScroll` 900、canvas/rail 高 180 完全一致；hover 时对应引导线 `is-active`、
+  其余 `dim`，移出与 Escape 均清除。
+- **7 节点**：7 行、引导线 0（`MAX_LEADERS`），栏列表 `clientHeight 148 / scrollHeight 154`
+  可滚动，`.topo` 无横向溢出；7 秒未变更数据的轮询下 `MutationObserver` 结构变更数 0。
+- **480px 窄屏**：单列堆叠、栏 110px 两列、引导线 0，`body.scrollWidth 480 == innerWidth`。
+- **控制台/网络**：应用代码 0 错误、0 弃用告警（仅 IDE 注入的 3 条日志）；
+  52 个成功请求全部在 `127.0.0.1:2546` 同源，含 vendored Cytoscape；
+  9 个 `net::ERR_ABORTED` 是导航时上一页在途请求被取消（requestId 均早于成功批次）。
+- `node --check` 两个 JS 模块、`go vet`、`go test -count=1 .`、`go build` 全部通过。
+- 未引入新依赖；`prefers-reduced-motion` 段未改，新元素无动画/过渡。
+
+### 反馈修正：去掉节点到标签的引导线（同日，已实施）
+
+用户看了实际效果后反馈「你不用搞小圆点到标签的连线啊，看着太抓马了」，并明确
+**hover 高亮保留**。删除的内容：
+
+- `views.js` 的 `<svg class="topo-leaders">` 骨架；`app.css` 的 4 条覆盖层样式与
+  `.topo` 上已无用的 `position:relative`。
+- `topology.js` 的 `drawLeaders()`、`MAX_LEADERS`、`leaders`/`activeCidr` 状态、
+  `setActive()` 里的路径类名切换、`reflow()`/`syncTopology()` 的重画调用、
+  栏 `scroll` 监听；`railParts()` 简化为只取索引栏的 `findRail()`。
+
+**保留**：12px 小圆点、右侧 168px 索引栏（序号 + CIDR + VM 放行配色）、两条边曲线与
+状态标签、容器查询堆叠、tooltip、hover 双向高亮（只切 `is-active` 类名）、Escape 清理。
+节点与子网的对应关系靠 `01/02` 序号和 hover 高亮，不再用连线。
+
+验证（本地预览，2 节点/两列布局）：`svg.topo-leaders` 与 `.topo-leaders path` 均为 0；
+hover 栏行仍使对应行 `is-active`、另一行不激活，移出与 Escape 清除；
+hover 前后 `#view` 高、`scrollHeight`、`bodyScroll`、canvas/rail 高完全一致；
+控制台 0 警告/错误；`node --check`、`go vet`、`go test -count=1 .`、`go build` 通过；
+全 dashboard grep 无 `topo-leaders`/`drawLeaders`/`MAX_LEADERS`/`leaders` 残留。
+
+### 未完成 / 遗留
+
+- **需要部署后看实际页面**：资产靠 `//go:embed` 内嵌，须重新构建并部署 desktop 二进制
+  （现网守护进程仍是旧内嵌资源）；本轮没有部署，也没有提交。
+- 168px 栏宽、12px 圆点、22px 行高经实测可用并定稿；但内置浏览器截图工具拿不到
+  滚动后/设备模拟后的画面，**两列布局的完整截图没有拿到**，上述结论来自 DOM 几何测量
+  与类名状态，加上一张 S1 单列截图。
+- 2 节点时没有重做像素级 hit-test（第十轮 616-617 行的方法）；S1 截图里两条曲线和
+  状态标签是分离的，`tap edge[?reprobe]` 代码未改。
+- 无引导线后，节点到子网的对应靠序号与 hover 高亮；7 节点时栏滚动仍能显示全部行
+  （第十一轮实测 `clientHeight 148 / scrollHeight 154`）。
+- 方案 B（真单向）仍未做；`+` 仍表示双向、`−` 表示 netstack 网关下不生效。
+
