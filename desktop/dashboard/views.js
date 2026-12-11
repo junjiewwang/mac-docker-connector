@@ -80,6 +80,8 @@ export function liveValues() {
     'cap.dns': dns.enabled ? (dns.listening ? `运行中 .${dns.suffix}` : (dns.start_error || '未运行')) : '未启用',
     'cap.vm': ui.vm?.vm_reachable ? '可达' : '不可达',
     'cap.time': dp.time || '--',
+    ...(Object.fromEntries(((dp.gateway || {}).bridges || []).map(b => [`gw.bridge.${b.name}`,
+      `${b.address} · 可达 ${(b.destinations || []).join(', ') || '无'} · TCP ${Math.max(0, (b.stats?.tcp_sessions || 0) - (b.stats?.tcp_closed || 0))} 活跃 / UDP ${Math.max(0, (b.stats?.udp_sessions || 0) - (b.stats?.udp_closed || 0))} 活跃 · ping ${fmt(b.stats?.echo_relayed)}`]))),
     'policy.count': `${cons.prefixes.length} 个前缀`,
     'policy.state': cons.aligned ? '与配置一致' : `待收敛：VM 缺少 ${cons.missing.length}，VM 多出 ${cons.extra.length}`,
     'policy.reconcile': `最近收敛 ${rec.last_reconcile || '--'}${rec.last_error ? ` · 错误 ${rec.last_error}` : ''}`,
@@ -139,6 +141,43 @@ export function consistency() {
   };
 }
 
+// What the kernel does with a network pair's traffic, as the gateway saw it:
+// the badge says whether the gateway answers it. A state only changes when a
+// held SYN is answered, or not, within the kernel's own handling.
+const PAIR_STATES = {
+  untested: ['未检验', 'muted'],
+  dropped: ['内核丢弃 · 网关应答', 'ok'],
+  forwarded: ['内核自己转发 · 网关不介入', 'warn'],
+  rejected: ['内核拒绝 · 网关无效', 'error'],
+};
+
+// gatewayPanel is the bridge gateway's: each network pair with what was
+// decided of it, which is the direct answer to "why don't these two networks
+// reach each other". Nothing when the data plane has no gateway.
+function gatewayPanel() {
+  const gw = ui.dataplane?.gateway;
+  if (!gw) return '';
+  const pairs = gw.pairs || [], bridges = gw.bridges || [];
+  const pairRows = pairs.length
+    ? pairs.map(p => {
+      const [label, cls] = PAIR_STATES[p.state] || [p.state, 'muted'];
+      return `<div class="row" style="justify-content:space-between;gap:10px">` +
+        `<span class="consistency">${esc(p.from)} → ${esc(p.to)}</span>` +
+        `<span class="badge ${cls}">${esc(label)}${p.testing ? ' · 检验中' : ''}</span></div>` +
+        `<div class="hint">${esc(p.evidence || '还没有连接来检验它')}${p.since ? ` · ${esc(p.since)}` : ''}</div>` +
+        `<button class="link-btn" data-act="gateway-reprobe" data-from="${esc(p.from)}" data-to="${esc(p.to)}">复测（下一个连接重新检验）</button>`;
+    }).join('<div style="height:10px"></div>')
+    : '<div class="hint">策略里没有网段对：在路由管理里添加 iptables A+B，两个网段的容器才能互访。</div>';
+  const errors = Object.entries(gw.errors || {}).map(([k, v]) => `<div class="notice warn">${esc(k)}：${esc(v)}</div>`).join('');
+  const served = bridges.length
+    ? flags(bridges.map(b => [b.name, `gw.bridge.${b.name}`])) : '';
+  return panel('网桥网关（容器跨网段互通）',
+    (!gw.running ? '<div class="notice warn">网关没有在运行</div>' : '') + errors +
+    pairRows + (served ? '<div class="hint" style="margin-top:10px">各网桥：地址 · 可达网段 · TCP 会话 / UDP 流 / 转发的 ping</div>' + served : '') +
+    `<div class="hint" style="margin-top:8px">每 ${esc(gw.reprobe)} 重新检验一次；帧 ${fmt(gw.stats?.frames)} · 进协议栈 ${fmt(gw.stats?.to_stack)} · 暂扣检验 ${fmt(gw.stats?.held)} · 找不到 MAC 丢弃 ${fmt(gw.stats?.no_mac)} · 发送失败 ${fmt(gw.stats?.send_errors)}</div>`,
+    'panelGateway');
+}
+
 // The diagnostics rail makes the backend's decision chain visible: each node
 // of handle() has its own counter, so a drop can be located at a glance.
 export function renderDiagnostics() {
@@ -185,6 +224,7 @@ export function renderDiagnostics() {
   return panel('链路剖面', `<div class="flow">${flow}</div>`) +
     panel('目的策略', policy) +
     panel('能力状态', capabilities) +
+    gatewayPanel() +
     panel('已知边界', boundaries);
 }
 

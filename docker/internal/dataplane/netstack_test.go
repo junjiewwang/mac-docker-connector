@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -109,11 +110,12 @@ func isTCPWith(flag byte) func([]byte) bool {
 // fakeDialer records what is dialed and hands out in-memory connections whose
 // other end the test holds.
 type fakeDialer struct {
-	mu    sync.Mutex
-	calls []string
-	err   error
-	tcp   chan net.Conn
-	udp   chan *fakeUDPConn
+	mu       sync.Mutex
+	calls    []string
+	err      error
+	tcp      chan net.Conn
+	udp      chan *fakeUDPConn
+	udpDelay atomic.Int64 // nanoseconds: how long a UDP connection takes to open
 }
 
 func newFakeDialer() *fakeDialer {
@@ -134,6 +136,9 @@ func (d *fakeDialer) DialContext(ctx context.Context, network, addr string) (net
 		d.tcp <- container
 		return client, nil
 	case "udp4":
+		if delay := d.udpDelay.Load(); delay > 0 {
+			time.Sleep(time.Duration(delay))
+		}
 		client, container := fakeUDPPair()
 		d.udp <- container
 		return client, nil
@@ -446,6 +451,47 @@ func TestUDPToAnUnlistedDestinationIsDroppedWithoutDialing(t *testing.T) {
 	s.expectNothing(t, 100*time.Millisecond)
 	if calls := s.dial.dialed(); len(calls) != 0 {
 		t.Fatalf("dialed %q", calls)
+	}
+}
+
+// A burst of datagrams waits in the flow's receive buffer while its
+// connection opens: none is dropped, however long the opening takes.
+func TestABurstOfDatagramsSurvivesASlowConnection(t *testing.T) {
+	s := startNetstack(t, nil)
+	s.dial.udpDelay.Store(int64(20 * time.Millisecond))
+
+	// Datagrams of a size a real one has: a burst of them is more than the
+	// stack's default 32 KiB buffer holds.
+	const burst = 300
+	payload := bytes.Repeat([]byte("q"), 1200)
+	for i := 0; i < burst; i++ {
+		s.in <- udpPacket(hostAddr, ctrAddr, 40000, 53, payload)
+	}
+	var container *fakeUDPConn
+	select {
+	case container = <-s.dial.udp:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no UDP connection was dialed")
+	}
+	got := make(chan int, 1)
+	buf := make([]byte, udpBuffer) // one datagram per read, however short
+	go func() {
+		n := 0
+		for n < burst {
+			if _, err := container.Read(buf); err != nil {
+				break
+			}
+			n++
+		}
+		got <- n
+	}()
+	select {
+	case n := <-got:
+		if n != burst {
+			t.Errorf("%d of %d datagrams came through the flow", n, burst)
+		}
+	case <-time.After(3 * time.Second):
+		t.Errorf("fewer than %d datagrams came within 3 s: the rest were dropped", burst)
 	}
 }
 

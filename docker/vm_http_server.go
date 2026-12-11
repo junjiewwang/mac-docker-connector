@@ -5,9 +5,12 @@ import (
 	"desktop-connector/internal/dataplane"
 	"desktop-connector/internal/dockerapi"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -15,6 +18,13 @@ import (
 // DataPlaneSource reports what the data plane does: for /api/dataplane/status.
 type DataPlaneSource interface {
 	Stats() dataplane.StatsView
+}
+
+// GatewaySource is the bridge gateway, for the data plane's status and its
+// retest of a network pair.
+type GatewaySource interface {
+	View() dataplane.GatewayView
+	Retest(from, to netip.Prefix) (dataplane.PairView, bool)
 }
 
 // ContainerLister gives the running containers, as the host resolves names by.
@@ -36,6 +46,8 @@ type VMHTTPServer struct {
 	// containers lists the running containers, when the daemon's socket is
 	// mounted into the connector; nil, and names cannot be resolved.
 	containers ContainerLister
+	// gateway is the netstack data plane's bridge gateway, where there is one.
+	gateway GatewaySource
 
 	// SSE 客户端管理
 	sseMu    sync.Mutex
@@ -43,8 +55,13 @@ type VMHTTPServer struct {
 }
 
 // NewVMHTTPServer 创建 VM HTTP 服务
-// dataPlane names the data plane; stats and containers may be nil.
-func NewVMHTTPServer(linkMgr *LinkManager, reconciler *AutoReconciler, localIP string, port int, dataPlane string, stats DataPlaneSource, containers ContainerLister) *VMHTTPServer {
+// dataPlane names the data plane; stats, containers and gateway may be nil.
+func NewVMHTTPServer(linkMgr *LinkManager, reconciler *AutoReconciler, localIP string, port int, dataPlane string, stats DataPlaneSource, containers ContainerLister, gateway GatewaySource) *VMHTTPServer {
+	// A nil gateway may come as a typed nil pointer, which in an interface is
+	// not nil: it is taken as the nil it means.
+	if g, ok := gateway.(*dataplane.Gateway); ok && g == nil {
+		gateway = nil
+	}
 	return &VMHTTPServer{
 		linkMgr:    linkMgr,
 		reconciler: reconciler,
@@ -53,6 +70,7 @@ func NewVMHTTPServer(linkMgr *LinkManager, reconciler *AutoReconciler, localIP s
 		dataPlane:  dataPlane,
 		stats:      stats,
 		containers: containers,
+		gateway:    gateway,
 	}
 }
 
@@ -72,6 +90,7 @@ func (s *VMHTTPServer) Start() error {
 	mux.HandleFunc("/api/reconcile/status", s.handleReconcileStatus)
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/dataplane/status", s.handleDataplaneStatus)
+	mux.HandleFunc("/api/dataplane/gateway/reprobe", s.handleGatewayReprobe)
 
 	listenAddr := fmt.Sprintf("%s:%d", s.localIP, s.port)
 	s.server = &http.Server{
@@ -156,7 +175,56 @@ func (s *VMHTTPServer) handleDataplaneStatus(w http.ResponseWriter, r *http.Requ
 			payload["echo_socket"] = kind
 		}
 	}
+	if s.gateway != nil {
+		payload["gateway"] = s.gateway.View()
+	}
 	s.writeJSON(w, http.StatusOK, payload)
+}
+
+// handleGatewayReprobe 让某个网段对（不给则全部）的下一条连接重新检验内核的处理
+// POST /api/dataplane/gateway/reprobe {"from":"172.17.0.0/16","to":"172.19.0.0/16"}
+func (s *VMHTTPServer) handleGatewayReprobe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeError(w, http.StatusMethodNotAllowed, "仅支持 POST 方法")
+		return
+	}
+	if s.gateway == nil {
+		s.writeError(w, http.StatusNotFound, "该数据面没有网桥网关")
+		return
+	}
+	var req struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10))
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			s.writeError(w, http.StatusBadRequest, "请求体不是合法的 JSON")
+			return
+		}
+	}
+	var pairs []dataplane.PairView
+	if req.From == "" && req.To == "" {
+		for _, pair := range s.gateway.View().Pairs {
+			if view, ok := s.gateway.Retest(netip.MustParsePrefix(pair.From), netip.MustParsePrefix(pair.To)); ok {
+				pairs = append(pairs, view)
+			}
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pairs": pairs})
+		return
+	}
+	from, fromErr := netip.ParsePrefix(req.From)
+	to, toErr := netip.ParsePrefix(req.To)
+	if fromErr != nil || toErr != nil || !from.Addr().Is4() || !to.Addr().Is4() {
+		s.writeError(w, http.StatusBadRequest, "from 和 to 都要是 IPv4 网段")
+		return
+	}
+	view, ok := s.gateway.Retest(from, to)
+	if !ok {
+		s.writeError(w, http.StatusNotFound, "这一对网段不在策略里")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pairs": []dataplane.PairView{view}})
 }
 
 // containerView is a container of the listing, with the one address the host

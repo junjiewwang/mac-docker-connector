@@ -69,6 +69,10 @@ function structureKey() {
     off: ui.dataplane?.echo_relay_off || '',
     prefixes: sorted(ui.dataplane?.destinations, String),
     confRoutes: sorted(ui.config?.routes, r => `${r.network}|${r.expose}`),
+    gateway: [ui.dataplane?.gateway?.running,
+      sorted(ui.dataplane?.gateway?.pairs, p => `${p.from}|${p.to}|${p.state}|${p.since}|${p.testing}|${p.evidence}`),
+      sorted(ui.dataplane?.gateway?.bridges, b => `${b.name}|${b.address}|${(b.destinations || []).join(',')}`),
+      ui.dataplane?.gateway?.reprobe, ui.dataplane?.gateway?.errors],
     confOther: [ui.config?.iptables, ui.config?.tokens, ui.config?.proxies, ui.config?.hosts, ui.config?.expose],
     sysRoutes: sorted(ui.status?.routes?.routes, r => `${r.network}|${r.status}`),
     containers: sorted(ui.containers?.containers, c => `${c.name}|${c.address}|${c.status}`),
@@ -196,6 +200,10 @@ const actions = {
     render(true);
     document.querySelector('[data-field="search"]')?.focus();
   },
+  'gateway-reprobe': el => run(async () => {
+    const r = await api.gatewayReprobe(el.dataset.from, el.dataset.to);
+    return { ok: r.ok !== false, message: `已安排复测 ${(r.pairs || []).length} 个网段对：各自的下一个连接会重新检验内核` };
+  }),
   'goto-routes': () => {
     switchTab('config');
     const panel = document.getElementById('panelRoutes');

@@ -43,6 +43,11 @@ type NetstackConfig struct {
 	LocalPorts []uint16
 	// Allowed are the CIDR prefixes the host may reach, all IPv4.
 	Allowed []string
+	// LinkOffloadsChecksums says the link's packets may carry a checksum as
+	// the sender's checksum offload left it, the pseudo-header sum, as frames
+	// tapped from a bridge may: the stack then takes checksums as right
+	// instead of checking them.
+	LinkOffloadsChecksums bool
 
 	UDPTimeout   time.Duration // a UDP flow closes when idle this long
 	EchoTimeout  time.Duration // an echo gets this long to come back
@@ -89,6 +94,11 @@ const (
 	tcpKeepaliveCount    = 4
 	// udpBuffer is the largest datagram a UDP session is read in.
 	udpBuffer = 65535
+	// udpReceiveBuffer is a UDP flow's receive buffer, as large as the stack
+	// allows: a burst of datagrams has room to queue while the flow's
+	// connection is dialed and its pumps start. The stack's default, 32 KiB,
+	// held some twenty datagrams and dropped the rest of a burst.
+	udpReceiveBuffer = int64(udp.MaxBufferSize)
 
 	// loopback is where this end's own ports are served.
 	loopback = "127.0.0.1"
@@ -130,11 +140,15 @@ func NewNetstack(cfg NetstackConfig) (*Netstack, error) {
 	})
 	// The endpoint carries raw IPv4 packets: no Ethernet, no ARP.
 	endpoint := channel.New(512, uint32(cfg.MTU), "")
+	var link stack.LinkEndpoint = endpoint
+	if cfg.LinkOffloadsChecksums {
+		link = offloadingLink{endpoint}
+	}
 	for _, step := range []struct {
 		what string
 		do   func() tcpip.Error
 	}{
-		{"create the link", func() tcpip.Error { return s.CreateNIC(1, endpoint) }},
+		{"create the link", func() tcpip.Error { return s.CreateNIC(1, link) }},
 		{"own address", func() tcpip.Error {
 			return s.AddProtocolAddress(1, tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
@@ -197,6 +211,14 @@ func unmapPrefix(p netip.Prefix) netip.Prefix {
 		bits -= 96 // a prefix of the mapped range, counted properly
 	}
 	return netip.PrefixFrom(addr, bits).Masked()
+}
+
+// offloadingLink is the stack's link where the sender's checksum offload may
+// have left a checksum unfinished: the stack is told it need not check them.
+type offloadingLink struct{ *channel.Endpoint }
+
+func (offloadingLink) Capabilities() stack.LinkEndpointCapabilities {
+	return stack.CapabilityRXChecksumOffload
 }
 
 func subnetOf(p netip.Prefix) tcpip.Subnet {
@@ -379,6 +401,7 @@ func (n *Netstack) acceptUDP(r *udp.ForwarderRequest) {
 	if udpErr != nil {
 		return
 	}
+	ep.SocketOptions().SetReceiveBufferSize(udpReceiveBuffer, false) // the endpoint clamps it to what it may take
 	container, err := n.dialLocal("udp4", dst, id.LocalPort)
 	if err != nil {
 		n.stats.DialErrors.Add(1)

@@ -1,0 +1,6 @@
+# 构建镜像用不到的文件：一个由 macOS 构建留在目录里的二进制、测试、说明。
+# 不加的话它们都会被 ADD 进构建上下文，改动时还会让构建缓存失效。
+desktop-connector
+*_test.go
+README.md
+.DS_Store

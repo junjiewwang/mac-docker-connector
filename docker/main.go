@@ -43,6 +43,9 @@ type config struct {
 	allow         []string // destinations the host may reach
 	dockerSocket  string   // the daemon's socket, for container names; empty: none mounted
 	debug         bool
+	// gatewayReprobe is how long what was decided of a network pair stands
+	// before the next connection tests the kernel again (netstack, service mode).
+	gatewayReprobe time.Duration
 }
 
 func parseConfig(args []string) (*config, error) {
@@ -60,6 +63,7 @@ func parseConfig(args []string) (*config, error) {
 	var allow string
 	fs.StringVar(&allow, "allow", "", "comma-separated IPv4 CIDRs the host may reach (netstack; with -mode service the desired state replaces them)")
 	fs.StringVar(&cfg.dockerSocket, "docker-socket", "", "the Docker socket, mounted into this container, to give the host container names (service mode)")
+	fs.DurationVar(&cfg.gatewayReprobe, "gateway-reprobe", dataplane.DefaultGatewayReprobe, "how long the kernel's handling of a network pair stands before the next connection tests it again (netstack, service mode)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -72,8 +76,8 @@ func parseConfig(args []string) (*config, error) {
 	if cfg.mode != "container" && cfg.mode != tunnelMode {
 		return nil, fmt.Errorf("-mode: %q is not \"container\" or \"service\"", cfg.mode)
 	}
-	if cfg.mtu <= 0 || cfg.heartbeatMs <= 0 {
-		return nil, fmt.Errorf("-mtu and -heartbeat must be positive")
+	if cfg.mtu <= 0 || cfg.heartbeatMs <= 0 || cfg.gatewayReprobe <= 0 {
+		return nil, fmt.Errorf("-mtu, -heartbeat and -gateway-reprobe must be positive")
 	}
 	if cfg.port < 1 || cfg.port > 65535 || cfg.httpPort < 1 || cfg.httpPort > 65535 {
 		return nil, fmt.Errorf("-port and -http-port must be between 1 and 65535")
@@ -113,6 +117,7 @@ func run(ctx context.Context, cfg *config) error {
 	// device serves; without one, the stack serves it on 127.0.0.1.
 	apiHost := addresses.localIP.String()
 	var dest *dataplane.Destinations
+	var gateway *dataplane.Gateway // the netstack data plane's bridge gateway, in service mode
 	var dp dataplane.Dataplane
 	var reporter dataplane.Reporter
 	switch cfg.dataplaneName {
@@ -141,6 +146,18 @@ func run(ctx context.Context, cfg *config) error {
 		fmt.Println("[DATAPLANE] netstack: sessions end here and are connected to their destinations locally")
 		dp, reporter, dest = stack, stack, stack.Destinations()
 		apiHost = "127.0.0.1"
+		if cfg.mode == tunnelMode {
+			// The pairs come with the desired state, which the service mode serves.
+			var err error
+			if gateway, err = dataplane.NewGateway(dataplane.GatewayConfig{Reprobe: cfg.gatewayReprobe}, nil); err != nil {
+				return err
+			}
+			if err := gateway.Start(ctx); err != nil {
+				return err
+			}
+			defer gateway.Close()
+			fmt.Printf("[DATAPLANE] netstack: containers of paired networks reach each other through the bridges' gateway\n")
+		}
 	}
 	defer dp.Close()
 
@@ -164,9 +181,9 @@ func run(ctx context.Context, cfg *config) error {
 	controls := newLegacyControls(addresses.localIP)
 	if cfg.mode == tunnelMode {
 		linkMgr := NewLinkManager()
-		reconciler := NewAutoReconciler(linkMgr, dest)
+		reconciler := NewAutoReconciler(linkMgr, dest, gateway)
 		reconciler.Start()
-		server := NewVMHTTPServer(linkMgr, reconciler, apiHost, cfg.httpPort, cfg.dataplaneName, reporter, dockerapi.NewInventory(cfg.dockerSocket, inventoryTTL))
+		server := NewVMHTTPServer(linkMgr, reconciler, apiHost, cfg.httpPort, cfg.dataplaneName, reporter, dockerapi.NewInventory(cfg.dockerSocket, inventoryTTL), gateway)
 		if err := server.Start(); err != nil {
 			fmt.Printf("HTTP API 启动失败: %v（继续运行隧道）\n", err)
 		} else {

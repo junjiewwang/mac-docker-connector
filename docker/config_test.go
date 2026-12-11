@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseConfigDefaultsKeepTheConnectorAsItWas(t *testing.T) {
@@ -14,7 +15,8 @@ func TestParseConfigDefaultsKeepTheConnectorAsItWas(t *testing.T) {
 	}
 	if cfg.host != "host.docker.internal" || cfg.port != 2511 || cfg.addr != "192.168.251.1/24" || cfg.mtu != 1400 ||
 		cfg.heartbeatMs != 5000 || cfg.mode != "container" || cfg.httpPort != 2522 ||
-		cfg.dataplaneName != dataplane.NameTun || cfg.allow != nil || cfg.debug {
+		cfg.dataplaneName != dataplane.NameTun || cfg.allow != nil || cfg.debug ||
+		cfg.dockerSocket != "" || cfg.gatewayReprobe != dataplane.DefaultGatewayReprobe || dataplane.DefaultGatewayReprobe != time.Minute {
 		t.Errorf("default config = %+v", cfg)
 	}
 }
@@ -24,6 +26,7 @@ func TestParseConfigReadsEveryFlag(t *testing.T) {
 		"-debug", "-mtu", "1300", "-host", "10.0.0.1", "-port", "2521", "-addr", "192.168.252.1/24",
 		"-heartbeat", "3000", "-mode", "service", "-http-port", "8080",
 		"-dataplane", "netstack", "-allow", "172.19.0.0/16, 10.244.0.0/16",
+		"-docker-socket", "/var/run/docker.sock", "-gateway-reprobe", "15s",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -35,18 +38,23 @@ func TestParseConfigReadsEveryFlag(t *testing.T) {
 	if len(cfg.allow) != 2 || cfg.allow[0] != "172.19.0.0/16" || cfg.allow[1] != "10.244.0.0/16" {
 		t.Errorf("allow = %q", cfg.allow)
 	}
+	if cfg.dockerSocket != "/var/run/docker.sock" || cfg.gatewayReprobe != 15*time.Second {
+		t.Errorf("config = %+v", cfg)
+	}
 }
 
 func TestParseConfigRefusesWhatItCannotRunWith(t *testing.T) {
 	for name, args := range map[string][]string{
-		"an unknown data plane":    {"-dataplane", "magic"},
-		"an unknown mode":          {"-mode", "server"},
-		"no MTU":                   {"-mtu", "0"},
-		"no heartbeat":             {"-heartbeat", "0"},
-		"a port out of range":      {"-port", "70000"},
-		"an API port out of range": {"-http-port", "0"},
-		"an argument":              {"extra"},
-		"an unknown flag":          {"-nope"},
+		"an unknown data plane":            {"-dataplane", "magic"},
+		"an unknown mode":                  {"-mode", "server"},
+		"no MTU":                           {"-mtu", "0"},
+		"no heartbeat":                     {"-heartbeat", "0"},
+		"no reprobe":                       {"-gateway-reprobe", "0"},
+		"a reprobe that is not a duration": {"-gateway-reprobe", "often"},
+		"a port out of range":              {"-port", "70000"},
+		"an API port out of range":         {"-http-port", "0"},
+		"an argument":                      {"extra"},
+		"an unknown flag":                  {"-nope"},
 	} {
 		if cfg, err := parseConfig(args); err == nil {
 			t.Errorf("%s: parseConfig = %+v, nil error", name, cfg)

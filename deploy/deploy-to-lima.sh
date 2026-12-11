@@ -49,14 +49,6 @@
 
 set -euo pipefail
 
-# 颜色输出
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m' # No Color
-
 # 默认配置
 VM_NAME="default"
 TARGET_ARCH=""  # 留空表示自动检测
@@ -80,11 +72,8 @@ BINARY_NAME="docker-connector"
 # VM 端临时路径
 VM_TMP="/tmp/docker-connector-deploy"
 
-log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
-log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
-log_step()  { echo -e "${BLUE}[STEP]${NC}  $*"; }
-log_cmd()   { echo -e "${CYAN}  \$ $*${NC}"; }
+# 颜色、日志和 run_cmd（--dry-run 时只打印）是三个部署脚本共用的
+source "${SCRIPT_DIR}/common.sh"
 
 # 解析命令行参数
 parse_args() {
@@ -130,16 +119,6 @@ detect_arch() {
                     TARGET_ARCH="amd64" ;;
     esac
     log_info "自动检测架构: ${host_arch} → GOARCH=${TARGET_ARCH}"
-}
-
-# 执行或模拟命令
-run_cmd() {
-    if [ "$DRY_RUN" = true ]; then
-        log_cmd "$@"
-    else
-        log_cmd "$@"
-        "$@"
-    fi
 }
 
 # ============================================================

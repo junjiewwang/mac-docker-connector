@@ -6,7 +6,7 @@ ENV GOPROXY=https://goproxy.cn
 ADD . /build/
 RUN CGO_ENABLED=0 GOARCH=${TARGETPLATFORM:6:5} GOOS=linux go build -ldflags "-s -w" -tags netgo -o desktop-connector .
 
-FROM alpine:3.10
+FROM alpine:3.22
 RUN  apk add --no-cache iptables && rm -rf /var/cache/apk/*
 COPY --from=builder /build/desktop-connector /usr/bin/
 CMD [ "desktop-connector" ]

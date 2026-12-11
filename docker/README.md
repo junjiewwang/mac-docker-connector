@@ -35,6 +35,27 @@ $ docker run -it -d --net host --restart always --name desktop-connector \
   `127.0.0.1` inside the container and on the tunnel address, for the host.
 - `GET /api/dataplane/status` reports the data plane, the allowed networks and
   its counters.
+- **Containers of different networks reach each other** where the engine's own
+  isolation keeps them apart (it drops their traffic, as Kiri does): the
+  `netstack` data plane in service mode answers, as the gateway of each
+  network's bridge, what containers send to another network that is paired with
+  theirs. A pair is the host config's `iptables A+B`. The connector takes a
+  pair over only where it has seen the kernel drop the traffic: the first
+  connection of a pair is held back for 60 ms for the kernel's own handling to
+  show, and tested again after `-gateway-reprobe` (default `60s`). It needs
+  `--network host` and the default `NET_RAW`, needs no `NET_ADMIN` and writes
+  no rule.
+  - The destination sees a gateway address as the source, the one of the
+    network the request came from.
+  - IP fragments are not forwarded: datagrams large enough to be fragmented
+    do not arrive. UDP and ICMP have no handshake to test with, and go
+    through until a connection's SYN has shown otherwise.
+  - `GET /api/dataplane/status` reports a `gateway` section: each pair with
+    what the kernel was seen to do with it (`untested`, `dropped`, `forwarded`,
+    `rejected`) and the evidence, and each bridge served.
+  - `POST /api/dataplane/gateway/reprobe` with
+    `{"from":"172.17.0.0/16","to":"172.19.0.0/16"}` (or nothing, for every
+    pair) tests the kernel again on each pair's next connection.
 - Pings are relayed through the connector's ICMP socket: the raw one, or the
   unprivileged ping one where the process has no `NET_RAW`. Where neither can
   be opened, pings go unanswered and TCP and UDP are not affected.

@@ -4,6 +4,7 @@ import (
 	"desktop-connector/internal/dataplane"
 	"desktop-connector/internal/infra"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -87,11 +88,18 @@ type DestinationSink interface {
 	SetDestinations(cidrs []string) error
 }
 
+// PairSink receives the network pairs whose containers reach each other
+// through the user-space data plane's bridge gateway, as that data plane needs
+// them: there is then no iptables rule to accept traffic between them.
+type PairSink = dataplane.PairSink
+
 type AutoReconciler struct {
 	linkMgr *LinkManager
 	// dest is set with a user-space data plane: the desired routes go to it
-	// then, and no rule or route is written.
-	dest DestinationSink
+	// then, and no rule or route is written. pairs is set with its bridge
+	// gateway, as the netstack data plane has one.
+	dest  DestinationSink
+	pairs PairSink
 
 	mu                sync.RWMutex
 	desired           DesiredNetworkState
@@ -101,16 +109,23 @@ type AutoReconciler struct {
 	lastManagedRoutes map[string]string
 }
 
-func NewAutoReconciler(linkMgr *LinkManager, dest DestinationSink) *AutoReconciler {
+// NewAutoReconciler reconciles toward a user-space data plane through dest,
+// and toward its bridge gateway through pairs; either may be nil, as the
+// kernel data plane's are.
+func NewAutoReconciler(linkMgr *LinkManager, dest DestinationSink, pairs PairSink) *AutoReconciler {
 	// The kernel data plane leaves its destinations a nil pointer, which in
 	// an interface is not nil: on the real VM that took the reconciler into
 	// the user-space branch, and the connector crashed on the pointer.
 	if d, ok := dest.(*dataplane.Destinations); ok && d == nil {
 		dest = nil
 	}
+	if p, ok := pairs.(*dataplane.Gateway); ok && p == nil {
+		pairs = nil
+	}
 	return &AutoReconciler{
 		linkMgr:           linkMgr,
 		dest:              dest,
+		pairs:             pairs,
 		lastManagedRoutes: make(map[string]string),
 	}
 }
@@ -195,23 +210,46 @@ func (r *AutoReconciler) Reconcile(reason string) error {
 }
 
 // reconcileDestinations gives a user-space data plane the desired routes as
-// the networks the host may reach. Nothing is written to iptables or to the
-// routing table, and no bridge needs to be found: the stack connects to the
-// destinations themselves.
+// the networks the host may reach, and its bridge gateway the connected
+// network pairs. Nothing is written to iptables or to the routing table, and
+// no bridge needs to be found: the stacks connect to the destinations
+// themselves.
 func (r *AutoReconciler) reconcileDestinations(reason string) error {
+	desired := r.DesiredState()
 	var networks []string
-	for _, route := range r.DesiredState().Routes {
+	for _, route := range desired.Routes {
 		if route.Network != "" {
 			networks = append(networks, route.Network)
 		}
 	}
-	var err error
-	if err = r.dest.SetDestinations(networks); err != nil {
-		err = fmt.Errorf("destinations: %w", err)
+	var pairs []dataplane.SubnetPair
+	var errs []error
+	for _, pair := range desired.IptablesPairs {
+		if !pair.Connect {
+			continue
+		}
+		subnets, err := dataplane.NewSubnetPair(pair.SubnetA, pair.SubnetB)
+		if err != nil {
+			errs = append(errs, err) // said, and left out: the others still go
+			continue
+		}
+		pairs = append(pairs, subnets)
 	}
+	var err error
+	if r.dest != nil {
+		if err = r.dest.SetDestinations(networks); err != nil {
+			err = fmt.Errorf("destinations: %w", err)
+		}
+	}
+	if r.pairs != nil {
+		if pairErr := r.pairs.SetPairs(pairs); pairErr != nil {
+			errs = append(errs, fmt.Errorf("network pairs: %w", pairErr))
+		}
+	}
+	err = errors.Join(append([]error{err}, errs...)...)
 	r.recordReconcileResult(nil, err)
 	if debug {
-		fmt.Printf("[AUTO] reconcile destinations: reason=%s networks=%d err=%v\n", reason, len(networks), err)
+		fmt.Printf("[AUTO] reconcile destinations: reason=%s networks=%d pairs=%d err=%v\n", reason, len(networks), len(pairs), err)
 	}
 	return err
 }

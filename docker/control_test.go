@@ -26,7 +26,7 @@ func (s *fakeSink) SetDestinations(cidrs []string) error {
 func TestReconcilerWithADestinationSinkHandsOverTheDesiredRoutesAndRunsNoCommand(t *testing.T) {
 	commands := captureCommands(t)
 	sink := &fakeSink{}
-	r := NewAutoReconciler(NewLinkManager(), sink)
+	r := NewAutoReconciler(NewLinkManager(), sink, nil)
 
 	if err := r.UpdateDesiredState(DesiredNetworkState{
 		Routes:  []DesiredRoute{{Network: "172.19.1.2/16"}, {Network: "10.244.0.0/16"}},
@@ -59,7 +59,7 @@ func TestReconcilerReportsADestinationItWasGivenAndKeepsTheLastOnes(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := NewAutoReconciler(NewLinkManager(), dest)
+	r := NewAutoReconciler(NewLinkManager(), dest, nil)
 
 	err = r.UpdateDesiredState(DesiredNetworkState{Routes: []DesiredRoute{{Network: "172.19.0.2/16"}, {Network: "fd00::/8"}}})
 	if err == nil || r.Status().LastError == "" {
@@ -82,7 +82,7 @@ func TestReconcilerReportsADestinationItWasGivenAndKeepsTheLastOnes(t *testing.T
 
 func TestReconcilerWithAFailingSinkReportsIt(t *testing.T) {
 	sink := &fakeSink{err: errors.New("boom")}
-	r := NewAutoReconciler(NewLinkManager(), sink)
+	r := NewAutoReconciler(NewLinkManager(), sink, nil)
 
 	if err := r.UpdateDesiredState(DesiredNetworkState{Routes: []DesiredRoute{{Network: "172.19.0.2/16"}}}); err == nil {
 		t.Error("UpdateDesiredState = nil error; the sink failed")
@@ -100,7 +100,7 @@ func TestReconcilerWithoutASinkStillRunsCommands(t *testing.T) {
 	var none *dataplane.Destinations
 	for name, sink := range map[string]DestinationSink{"no sink": nil, "a nil *Destinations": none} {
 		commands := captureCommands(t)
-		r := NewAutoReconciler(NewLinkManager(), sink)
+		r := NewAutoReconciler(NewLinkManager(), sink, nil)
 
 		if err := r.UpdateDesiredState(DesiredNetworkState{Routes: []DesiredRoute{{Network: "172.19.0.2/16"}}}); err != nil {
 			t.Errorf("%s: UpdateDesiredState = %v", name, err)
@@ -147,7 +147,7 @@ func TestDataplaneStatusReportsCountersAndDestinations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, &fakeDataPlane{dest: dest, off: "no ICMP socket"}, nil)
+	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, &fakeDataPlane{dest: dest, off: "no ICMP socket"}, nil, nil)
 
 	code, body := getJSON(t, s.handleDataplaneStatus, http.MethodGet, "/api/dataplane/status")
 
@@ -176,7 +176,7 @@ func TestDataplaneStatusNamesTheEchoSocketWhenPingsAreRelayed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, &fakeDataPlane{dest: dest, socket: "ping"}, nil)
+	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, &fakeDataPlane{dest: dest, socket: "ping"}, nil, nil)
 
 	_, body := getJSON(t, s.handleDataplaneStatus, http.MethodGet, "/api/dataplane/status")
 	if body["echo_socket"] != "ping" {
@@ -188,7 +188,7 @@ func TestDataplaneStatusNamesTheEchoSocketWhenPingsAreRelayed(t *testing.T) {
 }
 
 func TestDataplaneStatusWithoutCountersIsNotFound(t *testing.T) {
-	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameTun, nil, nil)
+	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameTun, nil, nil, nil)
 
 	if code, _ := getJSON(t, s.handleDataplaneStatus, http.MethodGet, "/api/dataplane/status"); code != http.StatusNotFound {
 		t.Errorf("status = %d, want %d", code, http.StatusNotFound)
@@ -196,7 +196,7 @@ func TestDataplaneStatusWithoutCountersIsNotFound(t *testing.T) {
 }
 
 func TestHealthNamesTheDataPlane(t *testing.T) {
-	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, nil)
+	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, nil, nil)
 
 	_, body := getJSON(t, s.handleHealth, http.MethodGet, "/api/health")
 	if body["status"] != "ok" || body["dataplane"] != "netstack" || body["mode"] != "service" {
@@ -217,7 +217,7 @@ func TestDockerContainersGivesTheListerSListing(t *testing.T) {
 		{Name: "shop-api-1", Service: "api", Project: "shop", Addresses: []string{"172.19.0.2", "172.20.0.5"}},
 		{Name: "on-host"},
 	}}
-	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, lister)
+	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, lister, nil)
 
 	code, body := getJSON(t, s.handleDockerContainers, http.MethodGet, "/api/docker/containers")
 	if code != http.StatusOK || body["ok"] != true {
@@ -250,16 +250,16 @@ func TestDockerContainersResolvesToTheAddressInTheRoutedNetwork(t *testing.T) {
 		{Name: "on-host"},
 	}}
 	// No reconciler: nothing is routed, and the first address stands.
-	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, lister)
+	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, lister, nil)
 	if got := addressesOf(t, s); got["shop-api-1"] != "172.19.0.2" || got["stray"] != "192.168.99.5" || got["on-host"] != "" {
 		t.Errorf("without routed networks: %v", got)
 	}
 
-	reconciler := NewAutoReconciler(NewLinkManager(), &fakeSink{})
+	reconciler := NewAutoReconciler(NewLinkManager(), &fakeSink{}, nil)
 	if err := reconciler.UpdateDesiredState(DesiredNetworkState{Routes: []DesiredRoute{{Network: "172.20.0.0/16"}, {Network: "10.9.0.0/16"}, {Network: "fd00::/8"}}}); err != nil {
 		t.Fatal(err)
 	}
-	s = NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, nil)
+	s = NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, nil, nil)
 	s.reconciler, s.containers = reconciler, lister
 	if got := addressesOf(t, s); got["shop-api-1"] != "172.20.0.5" || got["stray"] != "10.9.8.7" || got["on-host"] != "" {
 		t.Errorf("with routed networks: %v; want the address in one of them, else the first", got)
@@ -280,7 +280,7 @@ func addressesOf(t *testing.T, s *VMHTTPServer) map[string]string {
 
 func TestDockerContainersSaysWhyWhenTheDaemonFails(t *testing.T) {
 	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil,
-		&fakeLister{list: []dockerapi.Container{{Name: "db", Addresses: []string{"172.17.0.3"}}}, err: errors.New("docker socket /var/run/docker.sock: refused")})
+		&fakeLister{list: []dockerapi.Container{{Name: "db", Addresses: []string{"172.17.0.3"}}}, err: errors.New("docker socket /var/run/docker.sock: refused")}, nil)
 
 	_, body := getJSON(t, s.handleDockerContainers, http.MethodGet, "/api/docker/containers")
 	if err, _ := body["error"].(string); body["ok"] != false || !strings.Contains(err, "refused") || len(body["containers"].([]interface{})) != 1 {
@@ -292,7 +292,7 @@ func TestDockerContainersSaysWhyWhenTheDaemonFails(t *testing.T) {
 }
 
 func TestDockerContainersWithoutAListerSaysSo(t *testing.T) {
-	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, nil)
+	s := NewVMHTTPServer(nil, nil, "127.0.0.1", 0, dataplane.NameNetstack, nil, nil, nil)
 
 	_, body := getJSON(t, s.handleDockerContainers, http.MethodGet, "/api/docker/containers")
 	if body["ok"] != false || body["error"] == nil || body["containers"] == nil {

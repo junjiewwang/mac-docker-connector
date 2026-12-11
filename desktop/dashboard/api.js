@@ -32,4 +32,5 @@ export const api = {
   vmHealth: () => request('GET', '/api/vm/health'),
   dataplane: () => request('GET', '/api/vm/dataplane/status'),
   reconcileStatus: () => request('GET', '/api/vm/reconcile/status'),
+  gatewayReprobe: (from, to) => request('POST', '/api/vm/dataplane/gateway/reprobe', from ? { from, to } : undefined),
 };

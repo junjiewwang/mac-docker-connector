@@ -26,6 +26,10 @@
 #   --dry-run            仅显示将执行的命令，不实际执行
 #   --help               显示帮助
 #
+# 环境变量:
+#   CONNECTOR_CONF       覆盖 Desktop 配置文件路径（默认 brew etc 下的 docker-connector.conf），
+#                        便于在临时副本上验证配置同步，不影响线上配置
+#
 # 示例:
 #   # 编译 + 更新 + 重启
 #   bash deploy/deploy-desktop.sh
@@ -48,14 +52,6 @@
 
 set -euo pipefail
 
-# 颜色输出
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m' # No Color
-
 # 默认配置
 SKIP_BUILD=false
 BUILD_ONLY=false
@@ -69,17 +65,14 @@ DESKTOP_DIR="${PROJECT_ROOT}/desktop"
 BUILD_DIR="${PROJECT_ROOT}/build"
 BINARY_NAME="docker-connector-desktop"
 
+# 颜色、日志和 run_cmd（--dry-run 时只打印）是三个部署脚本共用的
+source "${SCRIPT_DIR}/common.sh"
+
 # Homebrew 路径（自动检测）
 BREW_PREFIX=""
 BREW_BIN=""
 BREW_CONF=""
 BREW_LOG=""
-
-log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
-log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
-log_step()  { echo -e "${BLUE}[STEP]${NC}  $*"; }
-log_cmd()   { echo -e "${CYAN}  \$ $*${NC}"; }
 
 # ============================================================
 # 解析命令行参数
@@ -104,20 +97,8 @@ parse_args() {
 # 显示帮助
 # ============================================================
 show_help() {
-    head -46 "$0" | tail -43
+    awk 'NR > 1 { if (NR > 4 && /^# ={10,}$/) exit; print }' "$0"
     exit 0
-}
-
-# ============================================================
-# 执行或模拟命令
-# ============================================================
-run_cmd() {
-    if [ "$DRY_RUN" = true ]; then
-        log_cmd "$@"
-    else
-        log_cmd "$@"
-        "$@"
-    fi
 }
 
 # ============================================================
@@ -153,7 +134,7 @@ detect_brew_paths() {
     fi
 
     BREW_BIN="${version_dir}bin/docker-connector"
-    BREW_CONF="${BREW_PREFIX}/etc/docker-connector.conf"
+    BREW_CONF="${CONNECTOR_CONF:-${BREW_PREFIX}/etc/docker-connector.conf}"
     BREW_LOG="${BREW_PREFIX}/var/log/docker-connector.log"
 
     log_info "Homebrew prefix: ${BREW_PREFIX}"
@@ -241,37 +222,56 @@ do_sync_config() {
         return 0
     fi
 
-    # conf 文件已存在，用 sed 原地更新对应行
-    log_info "更新现有配置文件: ${BREW_CONF}"
+    # conf 文件已存在：先算出目标内容，只有真的不同才写回。
+    # 只规范化 connector.env 管的三个键；route / vm-link / container-dns 等行原样保留。
+    local tmp_conf
+    tmp_conf=$(mktemp "${TMPDIR:-/tmp}/docker-connector-conf.XXXXXX") || {
+        log_error "无法创建临时文件"
+        exit 1
+    }
 
-    if [ -n "$env_addr" ]; then
-        if sudo grep -qE '^\s*addr\s' "$BREW_CONF"; then
-            run_cmd sudo sed -i '' "s|^[[:space:]]*addr[[:space:]].*|addr ${env_addr}|" "$BREW_CONF"
-        else
-            run_cmd sudo bash -c "echo 'addr ${env_addr}' >> '${BREW_CONF}'"
-        fi
-        log_info "  addr => ${env_addr}"
+    awk -v addr="$env_addr" -v port="$env_port" -v http="$env_http_port" '
+        function wanted(k) {
+            if (k == "addr") return addr
+            if (k == "port") return port
+            return http
+        }
+        {
+            key = ""
+            if ($0 ~ /^[ \t]*addr[ \t]/) key = "addr"
+            else if ($0 ~ /^[ \t]*port[ \t]/) key = "port"
+            else if ($0 ~ /^[ \t]*vm-http-port[ \t]/) key = "vm-http-port"
+            if (key != "" && wanted(key) != "") {
+                if (!(key in written)) { print key " " wanted(key); written[key] = 1 }
+                next
+            }
+            print
+        }
+        END {
+            if (addr != "" && !("addr" in written)) print "addr " addr
+            if (port != "" && !("port" in written)) print "port " port
+            if (http != "" && !("vm-http-port" in written)) print "vm-http-port " http
+        }
+    ' "$BREW_CONF" > "$tmp_conf"
+
+    if cmp -s "$tmp_conf" "$BREW_CONF"; then
+        log_info "配置一致，跳过同步（addr / port / vm-http-port 与 connector.env 相同，其余行未动）"
+        rm -f "$tmp_conf"
+        return 0
     fi
 
-    if [ -n "$env_port" ]; then
-        if sudo grep -qE '^\s*port\s' "$BREW_CONF"; then
-            run_cmd sudo sed -i '' "s|^[[:space:]]*port[[:space:]].*|port ${env_port}|" "$BREW_CONF"
-        else
-            run_cmd sudo bash -c "echo 'port ${env_port}' >> '${BREW_CONF}'"
-        fi
-        log_info "  port => ${env_port}"
-    fi
+    log_info "配置需要更新: ${BREW_CONF}"
+    (diff -u "$BREW_CONF" "$tmp_conf" || true) | sed -n '3,30p' | while IFS= read -r line; do
+        log_info "  ${line}"
+    done
 
-    if [ -n "$env_http_port" ]; then
-        if sudo grep -qE '^\s*vm-http-port\s' "$BREW_CONF"; then
-            run_cmd sudo sed -i '' "s|^[[:space:]]*vm-http-port[[:space:]].*|vm-http-port ${env_http_port}|" "$BREW_CONF"
-        else
-            run_cmd sudo bash -c "echo 'vm-http-port ${env_http_port}' >> '${BREW_CONF}'"
-        fi
-        log_info "  vm-http-port => ${env_http_port}"
+    run_cmd sudo cp "$tmp_conf" "$BREW_CONF"
+    rm -f "$tmp_conf"
+    if [ "$DRY_RUN" = true ]; then
+        log_info "DRY-RUN：仅展示变更，未写入配置"
+    else
+        log_info "配置同步完成"
     fi
-
-    log_info "配置同步完成"
 }
 
 # ============================================================
@@ -585,10 +585,6 @@ main() {
             check_env
             echo ""
 
-            # Step 0: 从 connector.env 同步配置
-            do_sync_config
-            echo ""
-
             # Step 1: 编译
             if [ "$SKIP_BUILD" = true ]; then
                 log_info "跳过编译 (--skip-build)"
@@ -605,19 +601,23 @@ main() {
                 return 0
             fi
 
-            # Step 2: 停止服务
+            # Step 2: 从 connector.env 同步配置（仅实际部署时，--build-only 不碰系统配置）
+            do_sync_config
+            echo ""
+
+            # Step 3: 停止服务
             do_stop_service
             echo ""
 
-            # Step 3: 替换二进制
+            # Step 4: 替换二进制
             do_replace_binary
             echo ""
 
-            # Step 4: 启动服务
+            # Step 5: 启动服务
             do_start_service
             echo ""
 
-            # Step 5: 验证
+            # Step 6: 验证
             do_verify
 
             # 摘要

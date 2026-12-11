@@ -145,7 +145,9 @@ func (i *Inventory) Containers(ctx context.Context) (list []Container, err error
 	if i.client == nil {
 		return nil, i.err // no socket was ever configured
 	}
-	if i.at.IsZero() || time.Since(i.at) > i.ttl {
+	// At least the TTL, not more than it: with a TTL of zero every call is due,
+	// and two readings of the clock one right after the other are often the same.
+	if i.at.IsZero() || time.Since(i.at) >= i.ttl {
 		if list, err := i.client.Containers(ctx); err == nil {
 			i.list, i.err = list, nil // only a good listing replaces the last good one
 		} else {
