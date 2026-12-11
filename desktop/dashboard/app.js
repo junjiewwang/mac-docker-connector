@@ -1,16 +1,16 @@
-import { ui, esc, setHTML, toast, patchLive, normalized, stable, overlaps, HISTORY_LIMIT } from './core.js';
+import { ui, esc, setHTML, toast, patchLive, normalized, overlaps, HISTORY_LIMIT } from './core.js';
 import { api } from './api.js';
-import * as views from './views.js';
-import { syncTopology, destroyTopology } from './topology.js';
+import { subnetOptions, liveValues } from './model.js';
+import { syncDiagnosticsDrawer } from './diagnostics.js';
+import { REGIONS, TAB_IDS, shape } from './regions.js';
 
-const RENDERERS = {
-  routes: views.renderRoutes,
-  config: views.renderConfig,
-  containers: views.renderContainers,
-};
 const REFRESH_MS = 15000;
 let timer = null;
 let announced = '';
+const regionKeys = {};
+const regionContext = {
+  reprobe: (from, to) => actions['gateway-reprobe']({ dataset: { from, to } }),
+};
 
 function val(id) {
   const typed = ui.forms[id];
@@ -18,15 +18,17 @@ function val(id) {
 }
 
 // A structural re-render is the only thing that can cost focus or scroll
-// position; keep both around and put them back afterwards.
+// position; keep both around and put them back afterwards. Scrollable regions
+// come from the registry, so a new one is covered without touching this function.
 function preserve(fn) {
-  const view = document.getElementById('view'), diag = document.getElementById('diagnostics');
-  const scroll = { view: view.scrollTop, diag: diag.scrollTop };
+  const scroll = REGIONS.filter(r => r.scroll).map(r => {
+    const el = document.getElementById(r.id);
+    return [el, el?.scrollTop ?? 0];
+  });
   const active = document.activeElement;
   const focus = active && active.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
   fn();
-  view.scrollTop = scroll.view;
-  diag.scrollTop = scroll.diag;
+  for (const [el, top] of scroll) if (el) el.scrollTop = top;
   if (focus) {
     const again = document.getElementById(focus.id);
     if (again) {
@@ -36,22 +38,28 @@ function preserve(fn) {
   }
 }
 
-function render(structure = false) {
-  if (structure) {
-    preserve(() => {
-      setHTML(document.getElementById('signal'), views.signal());
-      setHTML(document.getElementById('view'), (RENDERERS[ui.tab] || views.renderRoutes)());
-      setHTML(document.getElementById('diagnostics'), views.renderDiagnostics());
-    });
-    const canvas = ui.tab === 'config' ? document.getElementById('topoCanvas') : null;
-    if (canvas) {
-      syncTopology(canvas, views.topologyData(ui.config?.iptables || [], views.subnetOptions()),
-        (from, to) => actions['gateway-reprobe']({ dataset: { from, to } }));
-    } else {
-      destroyTopology();
+// Each region rebuilds only when its own key changes; a tab switch therefore
+// never touches the global signal band, and a poll that changes nothing calls
+// no setHTML at all. Every render patches live values inside each region.
+function render() {
+  const s = shape();
+  preserve(() => {
+    for (const region of REGIONS) {
+      const key = region.key(s);
+      if (key === regionKeys[region.id]) continue;
+      const el = document.getElementById(region.id);
+      if (!el) continue;
+      setHTML(el, region.render());
+      region.mount?.(el, regionContext);
+      regionKeys[region.id] = key;
     }
+    syncDiagnosticsDrawer();
+  });
+  const values = liveValues();
+  for (const region of REGIONS) {
+    const el = document.getElementById(region.id);
+    if (el) patchLive(values, el);
   }
-  patchLive(views.liveValues());
   document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
     const active = b.dataset.tab === ui.tab;
     b.classList.toggle('active', active);
@@ -62,38 +70,6 @@ function render(structure = false) {
   if (vm.textContent !== vmText) vm.textContent = vmText;
   const say = `数据面 ${ui.dataplane?.dataplane || 'unknown'}，VM ${ui.vm?.vm_reachable ? '在线' : '离线'}`;
   if (say !== announced) { announced = say; document.getElementById('announcer').textContent = say; }
-}
-
-// Only these shape changes require new markup; everything else is a text patch.
-// Lists are sorted: the backend builds some of them from maps, so their order
-// changes between polls without anything having actually changed.
-function sorted(list, by) {
-  return [...(list || [])].map(by).sort();
-}
-function structureKey() {
-  return stable({
-    tab: ui.tab,
-    dp: ui.dataplane?.dataplane,
-    off: ui.dataplane?.echo_relay_off || '',
-    prefixes: sorted(ui.dataplane?.destinations, String),
-    confRoutes: sorted(ui.config?.routes, r => `${r.network}|${r.expose}`),
-    gateway: [ui.dataplane?.gateway?.running,
-      sorted(ui.dataplane?.gateway?.pairs, p => `${p.from}|${p.to}|${p.state}|${p.since}|${p.testing}|${p.evidence}`),
-      sorted(ui.dataplane?.gateway?.bridges, b => `${b.name}|${b.address}|${(b.destinations || []).join(',')}`),
-      ui.dataplane?.gateway?.reprobe, ui.dataplane?.gateway?.errors],
-    confOther: [ui.config?.iptables, ui.config?.tokens, ui.config?.proxies, ui.config?.hosts, ui.config?.expose],
-    sysRoutes: sorted(ui.status?.routes?.routes, r => `${r.network}|${r.status}`),
-    containers: sorted(ui.containers?.containers, c => `${c.name}|${c.address}|${c.status}`),
-    containerError: ui.containers?.error || '',
-    dns: [ui.dns?.enabled, ui.dns?.listening, ui.dns?.start_error],
-    reconcile: [ui.reconcile?.last_error, sorted(ui.reconcile?.unresolved, String)],
-    discover: ui.discover,
-    fixResult: ui.fixResult,
-    rawOpen: ui.rawOpen,
-    raw: ui.rawOpen ? ui.raw : '',
-    advancedOpen: ui.advancedOpen,
-    search: ui.tab === 'containers' ? ui.search : '',
-  });
 }
 
 function sampleCounters() {
@@ -143,9 +119,7 @@ async function load() {
   const changed = norm !== ui.prevNorm;
   ui.prevNorm = norm;
   if (changed) {
-    const key = structureKey();
-    render(key !== ui.structKey);
-    ui.structKey = key;
+    render();
     const live = document.querySelector('.live');
     if (live) { live.classList.remove('pulse'); void live.offsetWidth; live.classList.add('pulse'); }
   }
@@ -171,6 +145,11 @@ async function run(action) {
 
 const actions = {
   refresh: () => load(),
+  'toggle-diagnostics': () => {
+    ui.diagOpen = !ui.diagOpen;
+    ui.diagUserSet = true;
+    syncDiagnosticsDrawer();
+  },
   'fix-routes': async () => {
     try {
       const data = await api.fixRoutes();
@@ -192,7 +171,7 @@ const actions = {
   'del-proxy': el => run(() => api.proxy('DELETE', el.dataset.rule)),
   'save-basic': () => run(() => api.basic(val('cfgLogLevel'), val('cfgPong') === 'on')),
   discover: async () => {
-    try { ui.discover = await api.discover(); render(true); }
+    try { ui.discover = await api.discover(); render(); }
     catch (e) { toast(`发现失败：${e.message}`, 'error'); }
   },
   'add-discovered': el => run(() => api.route('POST', el.dataset.network, false)),
@@ -201,11 +180,11 @@ const actions = {
     return run(() => api.containerDNS(val('cfgDNSSuffix').trim(), port));
   },
   'disable-container-dns': () => run(() => api.containerDNS('', 0)),
-  'toggle-advanced': () => { ui.advancedOpen = !ui.advancedOpen; render(true); },
+  'toggle-advanced': () => { ui.advancedOpen = !ui.advancedOpen; render(); },
   'clear-search': () => {
     ui.search = '';
     ui.forms.search = '';
-    render(true);
+    render();
     document.querySelector('[data-field="search"]')?.focus();
   },
   'gateway-reprobe': el => run(async () => {
@@ -223,13 +202,13 @@ const actions = {
       try { ui.raw = (await api.raw()).content || ''; }
       catch (e) { ui.raw = `// 加载失败: ${e.message}`; }
     }
-    render(true);
+    render();
   },
   'load-raw': async () => {
     try {
       ui.raw = (await api.raw()).content || '';
       ui.forms.cfgRaw = ui.raw;
-      render(true);
+      render();
     } catch (e) { toast(`加载失败：${e.message}`, 'error'); }
   },
   'save-raw': () => run(() => api.saveRaw(val('cfgRaw'))),
@@ -242,10 +221,10 @@ const actions = {
 };
 
 function switchTab(tab) {
-  if (!RENDERERS[tab]) return;
+  if (!TAB_IDS.includes(tab)) return;
   ui.tab = tab;
   ui.forms = {};
-  render(true);
+  render();
   load();
 }
 
@@ -281,7 +260,7 @@ document.getElementById('app').addEventListener('click', e => {
 function comboCandidates(id) {
   const exclude = id === 'cfgIptB' ? (ui.forms.cfgIptA || '') : '';
   const q = String(ui.combo.query[id] || '').toLowerCase();
-  return views.subnetOptions()
+  return subnetOptions()
     .filter(o => `${o.cidr} ${o.source} ${o.label || ''}`.toLowerCase().includes(q))
     .map(o => ({ ...o, disabled: overlaps(exclude, o.cidr) }));
 }
@@ -342,7 +321,7 @@ function selectCombo(id, value) {
   ui.combo.query[id] = '';
   ui.combo.active[id] = '';
   if (id === 'cfgIptA' && overlaps(value, ui.forms.cfgIptB || '')) ui.forms.cfgIptB = '';
-  render(true);
+  render();
   patchCombo(id, document.getElementById(id));
 }
 
@@ -401,7 +380,7 @@ document.getElementById('app').addEventListener('input', e => {
   ui.forms[id] = el.type === 'checkbox' ? el.checked : el.value;
   if (id === 'search') {
     ui.search = el.value;
-    render(true);
+    render();
     const again = document.querySelector('[data-field="search"]');
     if (again) { again.focus(); again.setSelectionRange(ui.search.length, ui.search.length); }
   }
@@ -414,7 +393,7 @@ document.getElementById('app').addEventListener('change', e => {
   // Subnet B's options depend on A: the same or an overlapping network is disabled.
   if (el.dataset.field === 'cfgIptA') {
     if (overlaps(ui.forms.cfgIptA || '', ui.forms.cfgIptB || '')) ui.forms.cfgIptB = '';
-    render(true);
+    render();
   }
 });
 
@@ -433,7 +412,7 @@ document.addEventListener('visibilitychange', () => {
 
 const app = document.getElementById('app');
 app.classList.add('is-entering');
-render(true);
+render();
 load();
 startPolling();
 setTimeout(() => app.classList.remove('is-entering'), 600);

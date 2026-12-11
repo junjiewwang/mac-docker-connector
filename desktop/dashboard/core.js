@@ -19,11 +19,13 @@ export const ui = {
   error: '',
   loading: true,
   advancedOpen: false,
-  // Local combobox UI state: never part of structureKey, so a poll cannot
+  // Local combobox UI state: never part of a region key, so a poll cannot
   // close the list or drop what is being typed.
   combo: { open: null, query: {}, active: {} },
+  // Local drawer state: never part of a region key, so a poll cannot close it.
+  diagOpen: false,
+  diagUserSet: false,
   prevNorm: '',
-  structKey: '',
   lastToast: { message: '', at: 0 },
   // In-memory samples of the cumulative counters, for rates and the sparkline.
   // Reloading the page starts over; there is no backend history.
@@ -117,14 +119,14 @@ export function normalized(data) { return stable(stripVolatile(data)); }
 // patchLive is the "no perceptible refresh" path: it writes only changed text
 // nodes (and the sparkline's points), never innerHTML, so no animation replays
 // and no focus, caret or scroll position is lost.
-export function patchLive(values) {
-  document.querySelectorAll('[data-live]').forEach(el => {
+export function patchLive(values, root = document) {
+  root.querySelectorAll('[data-live]').forEach(el => {
     const v = values[el.dataset.live];
     if (v === undefined) return;
     const s = String(v);
     if (el.textContent !== s) el.textContent = s;
   });
-  const line = document.querySelector('[data-live-points]');
+  const line = root.querySelector('[data-live-points]');
   if (line && values.sparkPoints !== undefined && line.getAttribute('points') !== values.sparkPoints) {
     line.setAttribute('points', values.sparkPoints);
   }

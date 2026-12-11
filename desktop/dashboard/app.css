@@ -151,10 +151,11 @@ body::before {
 
 .workspace {
   min-height: 0; overflow: hidden;
-  display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(280px, .95fr); gap: 22px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 22px;
+  counter-reset: section;
 }
 .view, .diagnostics {
-  min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain;
+  min-height: 0; min-width: 0; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: var(--line) transparent;
   padding-right: 4px;
 }
@@ -162,8 +163,36 @@ body::before {
 .view::-webkit-scrollbar-thumb, .diagnostics::-webkit-scrollbar-thumb, .rail::-webkit-scrollbar-thumb {
   background: var(--line); border-radius: 8px;
 }
-.view { display: flex; flex-direction: column; gap: 16px; counter-reset: section; }
-.diagnostics { display: flex; flex-direction: column; gap: 16px; counter-reset: section; }
+.view { display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+
+/* Diagnostics is a collapsible rail: a slim bar by default, a scrollable
+   column of tab-relevant panels when open. Width is the only layout change. */
+.diagnostics {
+  display: flex; flex-direction: column; gap: 0; width: 52px;
+  overflow: hidden; border-left: 1px solid var(--line-soft); padding: 0 0 0 8px;
+  transition: width .22s ease;
+}
+.diagnostics.is-open { width: 330px; gap: 16px; overflow-y: auto; }
+.diag-head { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; }
+.diag-toggle {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  background: var(--surface-2); color: var(--text-dim);
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 6px 8px; font-family: var(--mono); font-size: 11px;
+}
+.diag-toggle:hover { color: var(--text); border-color: var(--signal); }
+.diag-toggle-icon { color: var(--signal); font-size: 13px; }
+.diag-toggle-text { display: none; }
+.diagnostics.is-open .diag-toggle-text { display: inline; }
+.diag-summary { display: none; flex-wrap: wrap; gap: 4px 8px; font-family: var(--mono); font-size: 10px; color: var(--text-dim); }
+.diagnostics.is-open .diag-summary { display: flex; }
+.diag-chip { border: 1px solid var(--line-soft); border-radius: 999px; padding: 2px 7px; }
+.diag-attention { font-family: var(--mono); font-size: 10px; color: var(--caution); }
+.diag-attention[hidden] { display: none; }
+.diag-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--signal); }
+.diagnostics[data-attention="true"] .diag-dot { background: var(--caution); }
+.diag-panels { display: flex; flex-direction: column; gap: 16px; }
+.diag-panels[hidden] { display: none; }
 
 /* 编辑式面板 */
 .panel {
@@ -390,7 +419,8 @@ table.pair-table thead th { position: sticky; top: 0; z-index: 1; background: va
 }
 @media (max-width: 1180px) {
   .workspace { grid-template-columns: minmax(0, 1fr); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
-  .view, .diagnostics { overflow: visible; min-height: auto; }
+  .view, .diagnostics, .diagnostics.is-open { overflow: visible; min-height: auto; }
+  .diagnostics, .diagnostics.is-open { width: 100%; border-left: 0; border-top: 1px solid var(--line-soft); padding: 12px 0 0; }
   .signal { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .signal-cell:nth-child(2) { border-right: 0; }
   .signal-cell:nth-child(4) { border-right: 0; }

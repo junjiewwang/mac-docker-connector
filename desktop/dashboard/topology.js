@@ -11,6 +11,7 @@ let onReprobe = () => {};
 let signature = '';
 let anchor = null;
 let listeners = [];
+let observer = null;
 
 const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
 
@@ -125,6 +126,15 @@ function hideTooltip() {
   if (container) container.removeAttribute('aria-describedby');
 }
 
+// A collapsible rail changes the container width without changing the data.
+// Refit deterministically so the graph stays centred after a layout change.
+function reflow() {
+  if (!cy) return;
+  cy.resize();
+  cy.layout({ name: 'preset', fit: true, padding: 22, animate: false }).run();
+  placeTooltip();
+}
+
 function bind(c) {
   const onKey = e => { if (e.key === 'Escape') hideTooltip(); };
   const onReflow = () => placeTooltip();
@@ -145,6 +155,8 @@ function bind(c) {
 function destroy() {
   listeners.forEach(off => off());
   listeners = [];
+  observer?.disconnect();
+  observer = null;
   hideTooltip();
   if (cy) { cy.destroy(); cy = null; }
   container = null;
@@ -173,6 +185,8 @@ export function syncTopology(el, data, reprobe) {
       boxSelectionEnabled: false,
     });
     bind(cy);
+    observer = new ResizeObserver(reflow);
+    observer.observe(el);
   } else {
     hideTooltip();
     cy.elements().remove();
