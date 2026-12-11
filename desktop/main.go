@@ -128,6 +128,9 @@ func main() {
 		case "config":
 			sendConfig()
 			return
+		case "mcp":
+			// stdin/stdout carry JSON-RPC from here on; diagnostics go to stderr.
+			os.Exit(runMCP(os.Args[2:]))
 		}
 	}
 	if err := s.Run(); err != nil {

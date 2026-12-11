@@ -27,6 +27,7 @@ export const api = {
   discover: () => request('GET', '/api/config/discover'),
   containerDNS: (suffix, port) => request('PUT', '/api/config/container-dns', { suffix, port }),
   containers: () => request('GET', '/api/containers'),
+  subnets: () => request('GET', '/api/subnets'),
   dnsStatus: () => request('GET', '/api/container-dns/status'),
   vmStatus: () => request('GET', '/api/vm/status'),
   vmHealth: () => request('GET', '/api/vm/health'),

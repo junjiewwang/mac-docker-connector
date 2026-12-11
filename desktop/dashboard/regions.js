@@ -42,6 +42,8 @@ export function shape() {
     raw: ui.rawOpen ? ui.raw : '',
     advancedOpen: ui.advancedOpen,
     search: ui.tab === 'containers' ? ui.search : '',
+    subnets: sorted(ui.subnets?.options, o => `${o.cidr}|${o.source}|${o.label}`),
+    subnetsVMError: ui.subnets?.vm_error || '',
     picks: [ui.forms.cfgIptA || '', ui.forms.cfgIptB || ''],
     vm: ui.vm?.vm_reachable,
   };

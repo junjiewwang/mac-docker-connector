@@ -57,6 +57,22 @@ func canonicalPair(subnetA, subnetB string) (string, string) {
 	return b, a
 }
 
+// validateSubnetPair rejects, at the write, what the VM's NewSubnetPair would
+// reject at the reconcile: both must be CIDRs, and one may be neither the same
+// nor inside the other.
+func validateSubnetPair(subnetA, subnetB string) error {
+	a, b := normalizeCIDRString(subnetA), normalizeCIDRString(subnetB)
+	if a == "" || b == "" {
+		return fmt.Errorf("无效的 CIDR：%s + %s", subnetA, subnetB)
+	}
+	_, an, _ := net.ParseCIDR(a)
+	_, bn, _ := net.ParseCIDR(b)
+	if an.Contains(bn.IP) || bn.Contains(an.IP) {
+		return fmt.Errorf("两个子网相同或重叠：%s 与 %s", a, b)
+	}
+	return nil
+}
+
 func buildDesiredNetworkState() (*DesiredNetworkState, error) {
 	cfg, err := parseConfigToJSON()
 	if err != nil {

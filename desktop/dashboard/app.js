@@ -97,9 +97,10 @@ async function load() {
     ['dataplane', api.dataplane()],
     ['reconcile', api.reconcileStatus()],
     ['containers', api.containers()],
+    ['subnets', api.subnets()],
     ['config', api.config()],
   ];
-  const optional = new Set(['dataplane', 'vm', 'vmHealth', 'reconcile', 'dns', 'containers', 'config']);
+  const optional = new Set(['dataplane', 'vm', 'vmHealth', 'reconcile', 'dns', 'containers', 'subnets', 'config']);
   const results = await Promise.allSettled(jobs.map(([, p]) => p));
   const data = {};
   results.forEach((r, i) => {
@@ -171,7 +172,7 @@ const actions = {
   'del-proxy': el => run(() => api.proxy('DELETE', el.dataset.rule)),
   'save-basic': () => run(() => api.basic(val('cfgLogLevel'), val('cfgPong') === 'on')),
   discover: async () => {
-    try { ui.discover = await api.discover(); render(); }
+    try { ui.discover = await api.discover(); await load(); }
     catch (e) { toast(`发现失败：${e.message}`, 'error'); }
   },
   'add-discovered': el => run(() => api.route('POST', el.dataset.network, false)),

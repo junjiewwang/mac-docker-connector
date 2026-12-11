@@ -3,8 +3,8 @@
 // data-live keys so app.js can patch text instead of rebuilding the DOM.
 import { ui, esc, badge, dash, table, emptyState, ipInPrefix, canonicalCIDR } from './core.js';
 import {
-  statusLabels, containerResolvable, containerHostNetwork, containerOutsideOfRouting,
-  containerStatusLabels, consistency, subnetOptions, SHORT_STATE,
+  statusLabels, containerResolvable,   containerHostNetwork, containerOutsideOfRouting,
+  consistency, subnetOptions, SHORT_STATE,
 } from './model.js';
 import { input, panel, rosterEmpty, configRows, selectField } from './primitives.js';
 
@@ -192,6 +192,7 @@ export function renderConfig() {
   const fromB = options.find(o => o.cidr === pickedB);
   const sources = [...new Set(options.map(o => o.source))].join(' / ');
   const pairMeta = `候选 ${options.length} 个：${sources}` +
+    (ui.subnets?.vm_error ? `（VM 暂时取不到候选，沿用上一份：${ui.subnets.vm_error}）` : '') +
     (fromA ? ` · A：${fromA.source}` : '') + (fromB ? ` · B：${fromB.source}` : '') +
     '；相同/重叠网段已禁用（后端 NewSubnetPair 会拒绝）';
   const pairForm = `<div class="pair-form">` +
@@ -295,7 +296,7 @@ export function renderContainers() {
       (sub ? `<div class="roster-sub" title="${esc(sub)}">${esc(sub)}</div>` : '') + `</td>` +
       `<td>${dash(c.address || (c.addresses || []).join(', '))}</td>` +
       `<td><div class="name-chips">${chips || dash('')}</div></td>` +
-      `<td>${badge(status, `${statusSymbols[status] || ''} ${containerStatusLabels[status] || status}`)}</td></tr>`;
+      `<td>${badge(status, `${statusSymbols[status] || ''} ${(data.status_labels || {})[status] || status}`)}</td></tr>`;
   });
   const body = shown.length
     ? table(['容器', '地址', '可用的名字', '状态'], rows, 'roster')

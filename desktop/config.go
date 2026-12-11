@@ -211,6 +211,7 @@ func loadConfig(iface *water.Interface, init bool) *water.Interface {
 		}
 	}
 	containerDNSRuntime.noteConfig(containerDNS, containerDNSPort)
+	forgetDiscovered() // the config having changed is what dates a discovery
 	if clientConnected() {
 		sendLegacyControls(cli, hosts)
 	}

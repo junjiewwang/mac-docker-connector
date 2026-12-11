@@ -130,6 +130,7 @@ func startDashboard() {
 		mux.HandleFunc("/api/config/container-dns", handleAPIConfigContainerDNS)
 		mux.HandleFunc("/api/containers", handleAPIContainers)
 		mux.HandleFunc("/api/container-dns/status", handleAPIContainerDNSStatus)
+		mux.HandleFunc("/api/subnets", handleAPISubnets)
 
 		// 前端静态资源（编译期内嵌）
 		mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(dashboardAssets()))))
@@ -744,6 +745,11 @@ func handleAPIConfigIptables(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case "POST":
+		// Rejected now, at the write, rather than later by the VM's reconcile.
+		if err := validateSubnetPair(req.SubnetA, req.SubnetB); err != nil {
+			writeJSON(w, map[string]interface{}{"ok": false, "message": err.Error()})
+			return
+		}
 		line := fmt.Sprintf("iptables %s+%s", req.SubnetA, req.SubnetB)
 		if err := addConfigLine(line); err != nil {
 			writeJSON(w, map[string]interface{}{"ok": false, "message": err.Error()})
@@ -961,6 +967,10 @@ func handleAPIConfigDiscover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]interface{}{"ok": false, "message": err.Error(), "networks": []DockerSubnet{}})
 		return
 	}
+	if subnets == nil {
+		subnets = []DockerSubnet{} // an empty answer is a list, not a null
+	}
+	noteDiscovered(subnets)
 	writeJSON(w, map[string]interface{}{"ok": true, "networks": subnets})
 }
 

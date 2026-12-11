@@ -31,6 +31,9 @@ type containerView struct {
 	Address   string   `json:"address"`
 	Names     []string `json:"names"`
 	Status    string   `json:"status"`
+	// StatusLabel says what the status means for reaching the container from the
+	// Mac, in the daemon's words: the page and the MCP tools show the same one.
+	StatusLabel string `json:"status_label"`
 }
 
 const (
@@ -38,6 +41,19 @@ const (
 	containerHostNetwork      = "host-network-no-address"
 	containerOutsideOfRouting = "not-in-routed-network"
 )
+
+// containerStatusLabel names a status as the people using it would.
+func containerStatusLabel(status string) string {
+	switch status {
+	case containerResolvable:
+		return "可解析"
+	case containerHostNetwork:
+		return "host 网络无地址"
+	case containerOutsideOfRouting:
+		return "未在路由网段内"
+	}
+	return status
+}
 
 // stateView is a copy of the state, for an HTTP handler to read without a lock.
 type stateView struct {
@@ -111,13 +127,14 @@ func (s *containerState) replace(listing []containerRecord, warning string) {
 			}
 		}
 		views = append(views, containerView{
-			Name:      c.Name,
-			Service:   c.Service,
-			Project:   c.Project,
-			Addresses: append([]string(nil), c.Addresses...),
-			Address:   address,
-			Names:     names,
-			Status:    status,
+			Name:        c.Name,
+			Service:     c.Service,
+			Project:     c.Project,
+			Addresses:   append([]string(nil), c.Addresses...),
+			Address:     address,
+			Names:       names,
+			Status:      status,
+			StatusLabel: containerStatusLabel(status),
 		})
 	}
 	s.mu.Lock()

@@ -1,6 +1,6 @@
 // Derived state. Every view reads the same selectors, so a figure has one
 // definition and one meaning; nothing here writes to the DOM.
-import { ui, fmt, rate, sparkline, canonicalCIDR } from './core.js';
+import { ui, fmt, rate, sparkline } from './core.js';
 
 export const statusLabels = {
   ok: 'OK', missing: 'MISSING', conflict: 'CONFLICT', wrong_gw: 'WRONG GW', extra: 'EXTRA',
@@ -8,11 +8,6 @@ export const statusLabels = {
 export const containerResolvable = 'resolvable';
 export const containerHostNetwork = 'host-network-no-address';
 export const containerOutsideOfRouting = 'not-in-routed-network';
-export const containerStatusLabels = {
-  [containerResolvable]: '可解析',
-  [containerHostNetwork]: 'host 网络无地址',
-  [containerOutsideOfRouting]: '未在路由网段内',
-};
 
 // What the kernel does with a network pair's traffic, as the gateway saw it.
 export const PAIR_STATES = {
@@ -40,28 +35,9 @@ export function consistency() {
   };
 }
 
-// subnetOptions merges the sources the VM knows about, with the source shown
-// on each option so a non-Docker prefix is never passed off as a bridge.
-export function subnetOptions() {
-  const byCIDR = new Map();
-  const add = (raw, source, label, priority) => {
-    const cidr = canonicalCIDR(raw);
-    if (!cidr) return;
-    const old = byCIDR.get(cidr);
-    if (!old || priority < old.priority) byCIDR.set(cidr, { cidr, source, label, priority });
-  };
-  for (const b of ui.dataplane?.gateway?.bridges || []) {
-    add(b.address, '网关已打开', b.name, 0);
-    for (const d of b.destinations || []) add(d, '网关可达', b.name, 1);
-  }
-  for (const n of ui.discover?.networks || []) add(n.network, 'VM Docker 网桥', n.name, 2);
-  for (const d of ui.dataplane?.destinations || []) add(d, '已生效放行网段', '', 3);
-  for (const p of ui.config?.iptables || []) {
-    add(p.subnet_a, '当前规则', '', 4);
-    add(p.subnet_b, '当前规则', '', 4);
-  }
-  return [...byCIDR.values()].sort((a, b) => a.priority - b.priority || a.cidr.localeCompare(b.cidr));
-}
+// subnetOptions are merged by the daemon (/api/subnets): the dashboard page
+// and the MCP tools read the same list, with the same source for each network.
+export function subnetOptions() { return ui.subnets?.options || []; }
 
 function activeSessions(stats) {
   return {

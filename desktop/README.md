@@ -202,6 +202,52 @@ $ brew install docker-connector
 $ sudo go run main.go -port 2521 -addr 192.168.252.1/24 -cli false
 ```
 
+## MCP
+
+  The same binary can serve its settings to an AI assistant over stdio
+  (Model Context Protocol). It is a thin client of the running service: it
+  changes the network through the same API the dashboard page uses and keeps
+  no state of its own, so it needs the service to be running.
+```bash
+$ docker-connector mcp -port 2521
+```
+
+  An MCP client that starts a command takes it like this (the port is the
+  service's `-port`):
+```json
+{
+  "mcpServers": {
+    "docker-connector": {
+      "command": "/opt/homebrew/bin/docker-connector",
+      "args": ["mcp", "-port", "2521"],
+      "description": "Route to containers, look up their addresses and names, connect two subnets"
+    }
+  }
+}
+```
+
+  Tools:
+
+| Tool | What it does |
+|------|--------------|
+| `get_status` | Data plane, VM reachability, tunnel addresses, route counts, container DNS suffix, subnet pairs and their states |
+| `list_routes` | Every routed network, and whether it is in effect on the Mac's routes and the VM's prefixes |
+| `list_subnets` | Candidate networks by source; `refresh` asks the VM to discover Docker networks again |
+| `list_containers` | Containers with addresses and the names they resolve to; `query` and `limit` bound the answer |
+| `allow_route` | Route a network; a network already routed is left alone |
+| `remove_route` | Stop routing a network; takes `confirm: true` |
+| `connect_subnets` | Let two subnets reach each other both ways |
+| `remove_subnet_pair` | Remove that rule; takes `confirm: true` |
+| `reprobe_subnet_pair` | Have the gateway test both directions of a pair again on the next connection |
+| `set_container_dns` | Turn container name resolution on (suffix, port) or off (empty suffix) |
+| `check_connectivity` | One TCP connection from the Mac to a container's port, with the step it stopped at |
+
+  A write waits for the config to reload and reads its effect back before
+  answering, up to 15 s by default (`wait_sec`); `effective: false` means it
+  did not take yet. A subnet pair is `untested` until real traffic has crossed
+  it, which is not the same as broken. Nothing is authenticated: the process
+  only ever talks to `127.0.0.1`.
+
 ## References
 
 * [Internet Protocol](https://www.ietf.org/rfc/rfc791)

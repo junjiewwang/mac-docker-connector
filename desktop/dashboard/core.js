@@ -5,6 +5,8 @@ export const ui = {
   status: null,
   config: null,
   containers: null,
+  // Candidate networks, merged by the daemon (/api/subnets).
+  subnets: null,
   dns: null,
   vm: null,
   vmHealth: null,

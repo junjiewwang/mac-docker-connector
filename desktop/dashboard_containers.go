@@ -16,7 +16,18 @@ type containersResponse struct {
 	UpdatedAt string          `json:"updated_at,omitempty"`
 	Stale     bool            `json:"stale"`
 	Error     string          `json:"error,omitempty"`
-	Containers []containerView `json:"containers"`
+	// StatusLabels names each status the daemon may report, so a reader does
+	// not have to keep its own copy of what they mean.
+	StatusLabels map[string]string `json:"status_labels"`
+	Containers   []containerView  `json:"containers"`
+}
+
+func containerStatusLabels() map[string]string {
+	return map[string]string{
+		containerResolvable:       containerStatusLabel(containerResolvable),
+		containerHostNetwork:      containerStatusLabel(containerHostNetwork),
+		containerOutsideOfRouting: containerStatusLabel(containerOutsideOfRouting),
+	}
 }
 
 func handleAPIContainers(w http.ResponseWriter, r *http.Request) {
@@ -27,8 +38,9 @@ func handleAPIContainers(w http.ResponseWriter, r *http.Request) {
 	rt := containerDNSRuntime.view()
 	state := containerSnapshot()
 	resp := containersResponse{
-		Source:     "none",
-		Containers: state.Views,
+		Source:       "none",
+		StatusLabels: containerStatusLabels(),
+		Containers:   state.Views,
 	}
 	if resp.Containers == nil {
 		resp.Containers = []containerView{}
