@@ -1,7 +1,7 @@
 // Views: data in, HTML string out. Every interpolation of data goes through
 // esc(); only these literals are markup. Values that change on every poll carry
 // data-live keys so app.js can patch text instead of rebuilding the DOM.
-import { ui, esc, badge, dash, table, emptyState, fmt, rate, sparkline } from './core.js';
+import { ui, esc, badge, dash, table, emptyState, fmt, rate, sparkline, ipInPrefix, canonicalCIDR, overlaps } from './core.js';
 
 const statusLabels = {
   ok: 'OK', missing: 'MISSING', conflict: 'CONFLICT', wrong_gw: 'WRONG GW', extra: 'EXTRA',
@@ -24,9 +24,9 @@ function input(id, fallback, placeholder, extra = '') {
   return `<input id="${id}" data-field="${id}" value="${esc(value(id, fallback))}" placeholder="${esc(placeholder)}" ${extra}>`;
 }
 
-function panel(title, body, id = '') {
+function panel(title, body, id = '', note = '') {
   return `<div class="panel"${id ? ` id="${esc(id)}"` : ''}><div class="panel-head"><h2 class="panel-title">${esc(title)}</h2>` +
-    `</div>${body}</div>`;
+    (note ? `<span class="panel-note">${esc(note)}</span>` : '') + `</div>${body}</div>`;
 }
 
 function signalCell(label, body, cls = '') {
@@ -263,8 +263,132 @@ export function renderRoutes() {
     panel('Route Details', details);
 }
 
-function configRows(rows, columns, rowFn) {
-  return rows.length ? table(columns, rows.map(rowFn)) : '';
+function configRows(rows, columns, rowFn, cls = '') {
+  return rows.length ? table(columns, rows.map(rowFn), cls) : '';
+}
+
+// subnetOptions merges the three sources the VM knows about, with the source
+// shown on each option so a non-Docker prefix is never passed off as a bridge.
+export function subnetOptions() {
+  const byCIDR = new Map();
+  const add = (raw, source, label, priority) => {
+    const cidr = canonicalCIDR(raw);
+    if (!cidr) return;
+    const old = byCIDR.get(cidr);
+    if (!old || priority < old.priority) byCIDR.set(cidr, { cidr, source, label, priority });
+  };
+  for (const b of ui.dataplane?.gateway?.bridges || []) {
+    add(b.address, '网关已打开', b.name, 0);
+    for (const d of b.destinations || []) add(d, '网关可达', b.name, 1);
+  }
+  for (const n of ui.discover?.networks || []) add(n.network, 'VM Docker 网桥', n.name, 2);
+  for (const d of ui.dataplane?.destinations || []) add(d, '已生效放行网段', '', 3);
+  for (const p of ui.config?.iptables || []) {
+    add(p.subnet_a, '当前规则', '', 4);
+    add(p.subnet_b, '当前规则', '', 4);
+  }
+  return [...byCIDR.values()].sort((a, b) => a.priority - b.priority || a.cidr.localeCompare(b.cidr));
+}
+
+// A combobox: the native popup is drawn by the OS and can neither be styled
+// nor searched, so the field is an input with its own listbox (app.js patches).
+function selectField(id, options, selected, placeholder, exclude = '') {
+  return `<div class="select-wrap" data-combo="${id}" data-exclude="${esc(exclude)}">` +
+    `<label class="pair-kicker" for="${id}">${esc(placeholder)}</label>` +
+    `<div class="combo-input">` +
+    `<input id="${id}" data-field="${id}" data-combo-input="${id}" type="text" role="combobox" ` +
+    `aria-expanded="false" aria-controls="${id}-list" aria-autocomplete="list" aria-label="${esc(placeholder)}" ` +
+    `autocomplete="off" spellcheck="false" value="${esc(options.length ? selected : '')}" placeholder="${esc(placeholder)}">` +
+    `<span class="combo-icon" aria-hidden="true"></span></div>` +
+    `<ul class="combo-list" id="${id}-list" role="listbox" aria-label="${esc(placeholder)}候选网段" hidden></ul></div>`;
+}
+
+const PAIR_STATE_CLASS = Object.fromEntries(Object.keys(PAIR_STATES).map(k => [k, k]));
+const PAIR_STATE_LABEL = Object.fromEntries(Object.entries(PAIR_STATES).map(([k, [label]]) => [k, label]));
+
+// topology draws the network pairs as an inline SVG: + is a two-way pair of
+// directed arrows (one per kernel probe), - is a dashed line for a pair the
+// netstack gateway does not serve. Nothing here depends on a canvas or library.
+const SHORT_STATE = { dropped: '已应答', forwarded: '内核转发', rejected: '内核拒绝', untested: '未检验' };
+
+// Pure graph data: views own no renderer. topology.js turns this into a
+// Cytoscape.js graph, so rendering and layout are no longer tied to markup.
+export function topologyData(rules, options = []) {
+  const gw = ui.dataplane?.gateway;
+  const gwPairs = gw?.pairs || [];
+  const byCIDR = new Map(options.map(o => [o.cidr, o]));
+  const effective = new Set(consistency().prefixes);
+  const endpoints = new Set();
+  for (const p of rules) { endpoints.add(canonicalCIDR(p.subnet_a)); endpoints.add(canonicalCIDR(p.subnet_b)); }
+  for (const p of gwPairs) { endpoints.add(canonicalCIDR(p.from)); endpoints.add(canonicalCIDR(p.to)); }
+  const cidrs = [...endpoints].filter(Boolean).sort();
+  if (!rules.length && !gwPairs.length) return { empty: true, nodes: [], edges: [] };
+
+  const position = (i, n) => {
+    if (n === 1) return { x: 0, y: 0 };
+    if (n === 2) return { x: i === 0 ? 0 : 260, y: 0 };
+    return { x: (i % 3) * 230, y: Math.floor(i / 3) * 90 };
+  };
+  const nodes = cidrs.map((cidr, i) => {
+    const o = byCIDR.get(cidr);
+    const related = rules.filter(r => canonicalCIDR(r.subnet_a) === cidr || canonicalCIDR(r.subnet_b) === cidr);
+    const plus = related.filter(r => r.action !== 'disconnect').length;
+    const dirs = gwPairs.filter(p => canonicalCIDR(p.from) === cidr)
+      .map(p => `  → ${canonicalCIDR(p.to)}：${SHORT_STATE[p.state] || '未检验'}`);
+    return {
+      cidr, index: String(i + 1).padStart(2, '0'), position: position(i, cidrs.length),
+      detail: [`网段 ${cidr}`, `来源：${o?.source || '—'}${o?.label ? ` (${o.label})` : ''}`,
+        `VM 放行：${effective.has(cidr) ? '已生效' : '未生效'}`, `规则：+ ${plus} / − ${related.length - plus}`,
+        ...(dirs.length ? ['方向检验：', ...dirs] : [])].join('\n'),
+    };
+  });
+
+  const edges = [];
+  for (const r of rules) {
+    const a = canonicalCIDR(r.subnet_a), b = canonicalCIDR(r.subnet_b);
+    const connected = r.action !== 'disconnect';
+    if (!connected) {
+      edges.push({ id: `off|${a}|${b}`, from: a, to: b, connected: false, direction: 'a',
+        state: 'untested', label: '− 断开', reprobe: false,
+        detail: `${a} ↔ ${b}\n− 断开互通（netstack 网关不生效）` });
+      continue;
+    }
+    for (const [direction, from, to] of [['a', a, b], ['b', b, a]]) {
+      const probe = gwPairs.find(p => canonicalCIDR(p.from) === from && canonicalCIDR(p.to) === to);
+      const state = probe?.state || 'untested';
+      const label = SHORT_STATE[state] || '未检验';
+      const evidence = (probe?.evidence || '').slice(0, 90);
+      edges.push({
+        id: `${direction}|${a}|${b}`, from, to, connected: true, direction, state, label,
+        reprobe: !!gw?.running,
+        detail: [`${from} → ${to}`, `+ 双向互通 · ${label}`,
+          ...(evidence ? [`依据：${evidence}`] : []),
+          ...(probe?.since ? [`时间：${probe.since}`] : []),
+          '点击这条边可复测'].join('\n'),
+      });
+    }
+  }
+  return { empty: false, nodes, edges };
+}
+
+function topology(rules, options = []) {
+  const data = topologyData(rules, options);
+  if (data.empty) {
+    return rosterEmpty('暂无互通规则', '选择两个子网并点 + 添加双向互通，拓扑图会展示连通情况');
+  }
+  const legend = `<div class="topo-legend">` +
+    `<span><i class="lg bi"></i>+ 双向互通（两条贝塞尔曲线）</span>` +
+    `<span><i class="lg off"></i>− 断开互通（虚线）</span>` +
+    Object.entries(SHORT_STATE).map(([k, v]) =>
+      `<span title="${esc(v)}"><i class="lg dot state-${esc(k)}"></i></span>`).join('') +
+    `<span>状态色点见边标签；hover 看详情，点击边复测</span></div>`;
+  const summary = data.nodes.map(n => `${n.index} ${n.cidr}`).join('；') +
+    '。' + data.edges.map(e => `${e.from} → ${e.to}：${e.label}`).join('；');
+  return `<div class="topo">` +
+    `<div class="topo-canvas" id="topoCanvas" tabindex="0" role="img" aria-label="子网互通拓扑图：${esc(summary)}"></div>` +
+    `<ul class="sr-only">${data.nodes.map(n => `<li>${esc(n.index)} ${esc(n.cidr)}</li>`).join('')}` +
+    `${data.edges.map(e => `<li>${esc(e.from)} → ${esc(e.to)}：${esc(e.label)}</li>`).join('')}</ul>` +
+    legend + `</div>`;
 }
 
 export function renderConfig() {
@@ -320,15 +444,32 @@ export function renderConfig() {
     `<label class="hint"><input type="checkbox" data-field="cfgRouteExpose"${ui.forms.cfgRouteExpose ? ' checked' : ''}> expose</label>` +
     `<button class="btn primary" data-act="add-route">添加</button></div>`;
 
-  const iptables = configRows(cfg.iptables || [],
+  const rules = cfg.iptables || [];
+  const options = subnetOptions();
+  const pickedA = ui.forms.cfgIptA || '';
+  const pickedB = ui.forms.cfgIptB || '';
+  const iptables = configRows(rules,
     ['Subnet A', 'Subnet B', '动作', '操作'],
-    p => `<tr><td>${esc(p.subnet_a)}</td><td>${esc(p.subnet_b)}</td><td>${esc(p.action)}</td>` +
-      `<td><button class="btn danger" data-act="del-iptables" data-a="${esc(p.subnet_a)}" data-b="${esc(p.subnet_b)}">删除</button></td></tr>`) ||
-    emptyState('暂无 iptables 规则');
-  const iptablesBody = `<div class="notice warn">iptables 互通规则只作用于 tun 数据面；netstack 不写 iptables。</div>` +
-    iptables + `<div class="row" style="margin-top:12px">` +
-    input('cfgIptA', '', 'Subnet A') + input('cfgIptB', '', 'Subnet B') +
-    `<button class="btn primary" data-act="add-iptables">添加</button></div>`;
+    p => {
+      const connected = p.action !== 'disconnect';
+      return `<tr><td>${esc(p.subnet_a)}</td><td>${esc(p.subnet_b)}</td>` +
+        `<td>${connected ? badge('ok', '+ 双向互通') : badge('warn', '− 断开互通')}</td>` +
+        `<td><button class="btn danger" data-act="del-iptables" data-a="${esc(p.subnet_a)}" data-b="${esc(p.subnet_b)}">删除</button></td></tr>`;
+    }, 'pair-table') || rosterEmpty('暂无互通规则', '在上方选择两个子网并点 + 添加');
+  const fromA = options.find(o => o.cidr === pickedA);
+  const fromB = options.find(o => o.cidr === pickedB);
+  const sources = [...new Set(options.map(o => o.source))].join(' / ');
+  const pairMeta = `候选 ${options.length} 个：${sources}` +
+    (fromA ? ` · A：${fromA.source}` : '') + (fromB ? ` · B：${fromB.source}` : '') +
+    '；相同/重叠网段已禁用（后端 NewSubnetPair 会拒绝）';
+  const pairForm = `<div class="pair-form">` +
+    selectField('cfgIptA', options, pickedA, '子网 A') +
+    `<span class="pair-plus" aria-hidden="true" title="+ 双向互通">+</span>` +
+    selectField('cfgIptB', options, pickedB, '子网 B', pickedA) +
+    `<button class="btn primary pair-add" data-act="add-iptables" title="添加 + 双向互通（A ↔ B）" aria-label="添加 + 双向互通">+</button>` +
+    `<div class="pair-meta">${esc(pairMeta)}；点 + 添加双向互通。</div></div>`;
+  const iptablesBody = `<div class="pair-kicker">+ 双向互通 / − 断开互通（netstack 网关不生效）</div>` +
+    topology(rules, options) + pairForm + iptables;
   const hosts = `<div class="notice">方向：VM 解析 Mac 主机名（把 Mac 的 hosts 同步给 VM 的 DNS 服务），仅 tun 数据面可用。</div>` +
     `<div class="field" style="margin-top:12px"><label>hosts 配置</label>` +
     input('cfgHosts', cfg.hosts || '', '/etc/hosts .local .inc') +
@@ -358,7 +499,7 @@ export function renderConfig() {
     `<div style="margin-top:12px">${raw}</div>`;
 
   const advanced = ui.advancedOpen
-    ? `<div class="panel-grid" style="margin-top:12px"><div>${panel('子网互通 (iptables)', iptablesBody)}${panel('DNS & 代理', proxiesBody)}</div>` +
+    ? `<div class="panel-grid" style="margin-top:12px"><div>${panel('DNS & 代理', proxiesBody)}</div>` +
       `<div>${panel('导出与令牌', tokensBody)}</div></div>`
     : '';
   const advancedPanel = `<div class="panel"><div class="panel-head"><h2 class="panel-title">高级 / 旧功能</h2>` +
@@ -367,25 +508,14 @@ export function renderConfig() {
     `<button class="btn" style="margin-top:10px" data-act="toggle-advanced">${ui.advancedOpen ? '收起旧功能' : '展开旧功能'}</button>` +
     advanced + `</div>`;
 
-  return `<div class="panel-grid"><div>${panel('基础配置', basics)}${panel('容器名解析', containerDNS)}${advancedPanel}</div>` +
+  return `<div class="panel-grid"><div>${panel('基础配置', basics)}${panel('容器名解析', containerDNS)}` +
+    `${panel('子网互通 (iptables)', iptablesBody, 'panelIptables', `${rules.length} 条规则 · ${options.length} 个候选网段`)}${advancedPanel}</div>` +
     `<div>${panel('路由管理', routesBody, 'panelRoutes')}${panel('原始配置文件', rawBody)}</div></div>`;
 }
 
 // The status is derived from the VM's effective netstack prefixes, not from
 // /api/containers.status: older VM images omit the selected "address" field,
 // which used to mark every container as outside the routed networks.
-function ipInPrefix(ip, cidr) {
-  const parts = String(ip || '').split('.');
-  const [base, bits] = String(cidr || '').split('/');
-  const net = base.split('.');
-  if (parts.length !== 4 || net.length !== 4) return false;
-  const asInt = a => a.reduce((acc, v) => ((acc << 8) | (Number(v) & 255)) >>> 0, 0);
-  const n = Number(bits);
-  if (!Number.isInteger(n) || n < 0 || n > 32) return false;
-  const mask = n === 0 ? 0 : (0xffffffff << (32 - n)) >>> 0;
-  return (asInt(parts) & mask) === (asInt(net) & mask);
-}
-
 function containerStatus(c, prefixes) {
   const addresses = c.addresses || [];
   if (addresses.length === 0) return containerHostNetwork;

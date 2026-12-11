@@ -19,6 +19,9 @@ export const ui = {
   error: '',
   loading: true,
   advancedOpen: false,
+  // Local combobox UI state: never part of structureKey, so a poll cannot
+  // close the list or drop what is being typed.
+  combo: { open: null, query: {}, active: {} },
   prevNorm: '',
   structKey: '',
   lastToast: { message: '', at: 0 },
@@ -125,6 +128,34 @@ export function patchLive(values) {
   if (line && values.sparkPoints !== undefined && line.getAttribute('points') !== values.sparkPoints) {
     line.setAttribute('points', values.sparkPoints);
   }
+}
+
+// CIDR helpers shared by the views (topology/options) and app.js (form checks).
+export function ipInPrefix(ip, cidr) {
+  const parts = String(ip || '').split('.');
+  const [base, bits] = String(cidr || '').split('/');
+  const net = base.split('.');
+  if (parts.length !== 4 || net.length !== 4) return false;
+  const asInt = a => a.reduce((acc, v) => ((acc << 8) | (Number(v) & 255)) >>> 0, 0);
+  const n = Number(bits);
+  if (!Number.isInteger(n) || n < 0 || n > 32) return false;
+  const mask = n === 0 ? 0 : (0xffffffff << (32 - n)) >>> 0;
+  return (asInt(parts) & mask) === (asInt(net) & mask);
+}
+
+export function canonicalCIDR(raw) {
+  const [base, bits] = String(raw || '').trim().split('/');
+  const parts = base.split('.'), n = Number(bits);
+  if (parts.length !== 4 || !Number.isInteger(n) || n < 0 || n > 32) return '';
+  const ip = parts.reduce((acc, v) => ((acc << 8) | (Number(v) & 255)) >>> 0, 0);
+  const mask = n === 0 ? 0 : (0xffffffff << (32 - n)) >>> 0;
+  const net = (ip & mask) >>> 0;
+  return `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${n}`;
+}
+
+export function overlaps(a, b) {
+  if (!a || !b) return false;
+  return a === b || ipInPrefix(a.split('/')[0], b) || ipInPrefix(b.split('/')[0], a);
 }
 
 export function toast(message, type = '') {

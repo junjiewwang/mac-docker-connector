@@ -1,6 +1,7 @@
-import { ui, setHTML, toast, patchLive, normalized, stable, HISTORY_LIMIT } from './core.js';
+import { ui, esc, setHTML, toast, patchLive, normalized, stable, overlaps, HISTORY_LIMIT } from './core.js';
 import { api } from './api.js';
 import * as views from './views.js';
+import { syncTopology, destroyTopology } from './topology.js';
 
 const RENDERERS = {
   routes: views.renderRoutes,
@@ -42,6 +43,13 @@ function render(structure = false) {
       setHTML(document.getElementById('view'), (RENDERERS[ui.tab] || views.renderRoutes)());
       setHTML(document.getElementById('diagnostics'), views.renderDiagnostics());
     });
+    const canvas = ui.tab === 'config' ? document.getElementById('topoCanvas') : null;
+    if (canvas) {
+      syncTopology(canvas, views.topologyData(ui.config?.iptables || [], views.subnetOptions()),
+        (from, to) => actions['gateway-reprobe']({ dataset: { from, to } }));
+    } else {
+      destroyTopology();
+    }
   }
   patchLive(views.liveValues());
   document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
@@ -242,12 +250,128 @@ function switchTab(tab) {
 }
 
 document.getElementById('app').addEventListener('click', e => {
+  if (!e.target.closest?.('[data-combo]') && ui.combo.open) {
+    const id = ui.combo.open;
+    closeCombo(id, document.getElementById(id));
+  }
+  const icon = e.target.closest('.combo-icon');
+  if (icon) {
+    const wrap = icon.closest('[data-combo]');
+    const id = wrap?.dataset.combo;
+    const input = document.getElementById(id);
+    if (ui.combo.open === id) closeCombo(id, input);
+    else { input?.focus(); openCombo(id, input); }
+    return;
+  }
+  const option = e.target.closest('.combo-option[aria-disabled="false"]');
+  if (option) {
+    selectCombo(option.closest('[data-combo]')?.dataset.combo, option.dataset.value);
+    return;
+  }
   const tab = e.target.closest('[data-tab]');
   if (tab) { switchTab(tab.dataset.tab); return; }
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const action = actions[el.dataset.act];
   if (action) action(el);
+});
+
+// Searchable combobox: the listbox is patched on its own, never as part of
+// #view, so typing/being open cannot disturb the polling render path.
+function comboCandidates(id) {
+  const exclude = id === 'cfgIptB' ? (ui.forms.cfgIptA || '') : '';
+  const q = String(ui.combo.query[id] || '').toLowerCase();
+  return views.subnetOptions()
+    .filter(o => `${o.cidr} ${o.source} ${o.label || ''}`.toLowerCase().includes(q))
+    .map(o => ({ ...o, disabled: overlaps(exclude, o.cidr) }));
+}
+
+function patchCombo(id, input) {
+  const list = document.getElementById(`${id}-list`);
+  if (!list) return;
+  const open = ui.combo.open === id;
+  list.hidden = !open;
+  if (input) input.setAttribute('aria-expanded', String(open));
+  if (!open) {
+    if (input) input.removeAttribute('aria-activedescendant');
+    return;
+  }
+  const candidates = comboCandidates(id);
+  const groups = new Map();
+  for (const o of candidates) {
+    if (!groups.has(o.source)) groups.set(o.source, []);
+    groups.get(o.source).push(o);
+  }
+  let html = '', n = 0, activeId = '';
+  for (const [source, items] of groups) {
+    html += `<li class="combo-group" role="presentation">${esc(source)}</li>`;
+    for (const o of items) {
+      const optId = `${id}-opt-${n++}`;
+      if (ui.combo.active[id] === o.cidr) activeId = optId;
+      html += `<li class="combo-option${o.disabled ? ' is-disabled' : ''}${o.cidr === ui.combo.active[id] ? ' is-active' : ''}" ` +
+        `id="${optId}" role="option" data-value="${esc(o.cidr)}" aria-selected="${o.cidr === (ui.forms[id] || '')}" aria-disabled="${o.disabled}">` +
+        `<span class="combo-cidr">${esc(o.cidr)}</span>` +
+        `<span class="combo-meta">${esc(o.source)}${o.label ? ` · ${esc(o.label)}` : ''}${o.disabled ? ' · 重叠' : ''}</span></li>`;
+    }
+  }
+  if (!candidates.length) html = `<li class="combo-empty" role="presentation">无匹配网段</li>`;
+  setHTML(list, html);
+  if (input) {
+    if (activeId) input.setAttribute('aria-activedescendant', activeId);
+    else input.removeAttribute('aria-activedescendant');
+  }
+}
+
+function openCombo(id, input) {
+  ui.combo.open = id;
+  patchCombo(id, input);
+}
+
+function closeCombo(id, input) {
+  ui.combo.open = null;
+  ui.combo.query[id] = '';
+  ui.combo.active[id] = '';
+  if (input) input.value = ui.forms[id] || '';
+  patchCombo(id, input);
+}
+
+function selectCombo(id, value) {
+  if (!value) return;
+  ui.forms[id] = value;
+  ui.combo.open = null;
+  ui.combo.query[id] = '';
+  ui.combo.active[id] = '';
+  if (id === 'cfgIptA' && overlaps(value, ui.forms.cfgIptB || '')) ui.forms.cfgIptB = '';
+  render(true);
+  patchCombo(id, document.getElementById(id));
+}
+
+document.getElementById('app').addEventListener('focusin', e => {
+  const input = e.target.closest?.('[data-combo-input]');
+  if (input) openCombo(input.dataset.comboInput, input);
+});
+document.getElementById('app').addEventListener('keydown', e => {
+  const input = e.target.closest?.('[data-combo-input]');
+  if (!input) return;
+  const id = input.dataset.comboInput;
+  const items = [...document.querySelectorAll(`#${id}-list .combo-option[aria-disabled="false"]`)];
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (ui.combo.open !== id) openCombo(id, input);
+    const at = items.findIndex(x => x.dataset.value === ui.combo.active[id]);
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    const next = items[(at + step + items.length) % Math.max(1, items.length)];
+    if (next) { ui.combo.active[id] = next.dataset.value; patchCombo(id, input); }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const value = ui.combo.active[id] || items[0]?.dataset.value;
+    if (value) selectCombo(id, value);
+  } else if (e.key === 'Escape') {
+    closeCombo(id, input);
+  } else if (e.key === 'Tab') {
+    ui.combo.open = null;
+    patchCombo(id, input);
+  }
 });
 
 // ARIA tablist: arrow keys move between tabs, Tab still leaves the list.
@@ -267,6 +391,13 @@ document.getElementById('app').addEventListener('input', e => {
   const el = e.target.closest('[data-field]');
   if (!el) return;
   const id = el.dataset.field;
+  if (el.dataset.comboInput) {
+    ui.combo.query[id] = el.value;
+    ui.combo.active[id] = '';
+    if (el.value === '') ui.forms[id] = '';
+    openCombo(id, el);
+    return;
+  }
   ui.forms[id] = el.type === 'checkbox' ? el.checked : el.value;
   if (id === 'search') {
     ui.search = el.value;
@@ -278,7 +409,13 @@ document.getElementById('app').addEventListener('input', e => {
 
 document.getElementById('app').addEventListener('change', e => {
   const el = e.target.closest('select[data-field], input[type=checkbox][data-field]');
-  if (el) ui.forms[el.dataset.field] = el.type === 'checkbox' ? el.checked : el.value;
+  if (!el) return;
+  ui.forms[el.dataset.field] = el.type === 'checkbox' ? el.checked : el.value;
+  // Subnet B's options depend on A: the same or an overlapping network is disabled.
+  if (el.dataset.field === 'cfgIptA') {
+    if (overlaps(ui.forms.cfgIptA || '', ui.forms.cfgIptB || '')) ui.forms.cfgIptB = '';
+    render(true);
+  }
 });
 
 function startPolling() {

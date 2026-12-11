@@ -304,6 +304,87 @@ table.roster td { word-break: normal; overflow-wrap: anywhere; }
 .empty-title { font-family: var(--font-head); font-size: 18px; font-weight: 600; color: var(--text); }
 .empty-hint { font-family: var(--mono); font-size: 11px; color: var(--text-dim); margin-top: 8px; line-height: 1.7; }
 
+/* 子网互通拓扑：Cytoscape.js 画布 + 挂在 body 上的浮层 tooltip */
+.topo { margin: 10px 0 12px; padding: 10px; background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+.topo-canvas { width: 100%; height: 180px; display: block; }
+.topo-canvas:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+.topo-tooltip {
+  position: fixed; top: 0; left: 0; z-index: 40; width: max-content;
+  max-width: 280px; max-height: 180px; overflow: auto;
+  padding: 9px 11px; white-space: pre-line; line-height: 1.6;
+  font-family: var(--mono); font-size: 10px; color: var(--text-dim);
+  background: var(--surface); border: 1px solid var(--line); border-top: 2px solid var(--signal);
+  border-radius: var(--radius-sm); box-shadow: 0 8px 24px rgba(0, 0, 0, .22);
+  pointer-events: none; scrollbar-width: thin; scrollbar-color: var(--line) transparent;
+}
+.topo-tooltip[hidden] { display: none; }
+.topo-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-top: 8px; font-family: var(--mono); font-size: 10px; color: var(--text-dim); }
+.topo-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.lg { width: 18px; border-top: 2px solid var(--text-faint); }
+.lg.bi { border-color: var(--signal); }
+.lg.off { border-top-style: dashed; }
+.lg.dot { width: 7px; height: 7px; border: 0; border-radius: 50%; background: var(--text-faint); }
+.lg.state-dropped { background: var(--signal); }
+.lg.state-forwarded { background: var(--caution); }
+.lg.state-rejected { background: var(--fault); }
+.lg.state-untested { opacity: .5; }
+
+.pair-kicker { font-family: var(--mono); font-size: 10px; letter-spacing: .1em; color: var(--text-faint); text-transform: uppercase; }
+.pair-form {
+  display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr) 34px; gap: 10px;
+  align-items: end; margin: 0 0 14px; padding: 12px 14px 10px;
+  background: var(--surface-2); border: 1px solid var(--line-soft); border-top: 2px solid var(--signal); border-radius: var(--radius-sm);
+}
+.select-wrap { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.select-wrap .pair-kicker { order: 0; }
+.combo-input { position: relative; }
+.combo-input input {
+  width: 100%; height: 34px; padding: 6px 28px 6px 9px;
+  background: var(--ink); color: var(--text); border: 1px solid var(--line); border-radius: var(--radius-sm);
+  font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums;
+  transition: border-color .18s ease;
+}
+.combo-input input:hover, .combo-input input[aria-expanded="true"] { border-color: var(--signal); }
+.combo-icon {
+  position: absolute; right: 12px; top: 50%; width: 7px; height: 7px; cursor: pointer;
+  border-right: 1.5px solid var(--signal); border-bottom: 1.5px solid var(--signal);
+  transform: translateY(-70%) rotate(45deg);
+}
+.combo-list {
+  position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; min-width: 260px;
+  max-height: 220px; overflow-y: auto; overscroll-behavior: contain; list-style: none;
+  background: var(--surface); border: 1px solid var(--line); border-top: 2px solid var(--signal);
+  border-radius: var(--radius-sm); box-shadow: 0 8px 24px rgba(0, 0, 0, .22);
+  scrollbar-width: thin; scrollbar-color: var(--line) transparent;
+}
+.combo-list[hidden] { display: none; }
+.select-wrap[data-combo="cfgIptB"] .combo-list { left: auto; right: 0; }
+.combo-meta { font-size: 10px; color: var(--text-dim); text-align: right; white-space: nowrap; }
+.combo-group {
+  padding: 8px 10px 4px; font-family: var(--mono); font-size: 10px; letter-spacing: .1em;
+  color: var(--text-faint); text-transform: uppercase;
+}
+.combo-option {
+  display: flex; justify-content: space-between; gap: 10px; align-items: baseline;
+  padding: 6px 10px 6px 12px; cursor: pointer; border-left: 2px solid transparent;
+  font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.combo-option:hover, .combo-option.is-active { background: var(--surface-hover); border-left-color: var(--signal); }
+.combo-option[aria-selected="true"] .combo-cidr { color: var(--signal); }
+.combo-option.is-disabled { color: var(--text-faint); cursor: default; border-left-color: transparent; }
+.combo-option.is-disabled:hover { background: transparent; }
+.combo-cidr { color: var(--text); }
+.combo-empty { padding: 16px 12px; font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
+.pair-plus { align-self: end; text-align: center; padding-bottom: 6px; font-family: var(--font-data); font-size: 20px; color: var(--signal); }
+.pair-add { width: 34px; height: 34px; padding: 0; font-size: 18px; line-height: 1; font-family: var(--font-data); }
+.pair-meta { grid-column: 1 / -1; font-family: var(--mono); font-size: 10px; color: var(--text-dim); line-height: 1.6; }
+table.pair-table { table-layout: fixed; }
+table.pair-table th:nth-child(1) { width: 28%; }
+table.pair-table th:nth-child(2) { width: 28%; }
+table.pair-table th:nth-child(3) { width: 26%; }
+table.pair-table th:nth-child(4) { width: 18%; }
+table.pair-table thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); border-bottom: 1px solid var(--line); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
@@ -323,4 +404,7 @@ table.roster td { word-break: normal; overflow-wrap: anywhere; }
   .main { padding: 14px; }
   .signal { grid-template-columns: 1fr; }
   .signal-cell { border-right: 0; border-bottom: 1px solid var(--line-soft); }
+  .pair-form { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .pair-plus { padding-bottom: 0; }
+  .pair-add { width: 100%; }
 }
